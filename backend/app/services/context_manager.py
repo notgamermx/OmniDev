@@ -30,11 +30,12 @@ class ContextWindow:
         return sum(self._estimate_tokens(msg) for msg in self._messages)
 
     def _estimate_tokens(self, message: Dict[str, Any]) -> int:
-        """Rough token estimation (4 chars ~ 1 token)."""
+        """Conservative token estimation accounting for UTF-8 and code punctuation."""
         content = message.get("content", "")
         if isinstance(content, str):
-            return len(content) // 4 + 10  # +10 for role overhead
-        return 10
+            byte_len = len(content.encode("utf-8"))
+            return max(len(content), byte_len) // 3 + 12
+        return 12
 
     def append(self, role: str, content: str, metadata: Optional[Dict] = None) -> None:
         """Append a message to the context window."""
@@ -145,12 +146,12 @@ class ContextManager:
         }
         self._thought_history.append(thought)
 
-        if is_reasoning and len(self._thought_history) > self.compaction_window:
+        if is_reasoning and self.compaction_window > 0 and len(self._thought_history) > self.compaction_window:
             self._compact_thoughts()
 
     def _compact_thoughts(self) -> None:
         """Compact old thoughts into a summary."""
-        if len(self._thought_history) <= self.compaction_window:
+        if self.compaction_window <= 0 or len(self._thought_history) <= self.compaction_window:
             return
 
         # Keep recent thoughts and summarize older ones
@@ -178,23 +179,42 @@ class ContextManager:
             self._compact_messages()
 
     def _compact_messages(self) -> None:
-        """Remove oldest messages while preserving essential context."""
-        if len(self._context.messages) <= self.preserve_first_n + 1:  # +1 for system
+        """Remove oldest non-system messages while always retaining system prompts and latest turn."""
+        messages = self._context.messages
+        if not messages:
             return
 
-        # Preserve system prompt and first N messages
-        system_msg = self._context.messages[0] if self._context.messages else None
-        preserved = self._context.messages[:self.preserve_first_n + 1]
-        rest = self._context.messages[self.preserve_first_n + 1:]
+        # Preserve contiguous leading system messages dynamically (never pinning an orphaned assistant turn).
+        system_end = 0
+        while system_end < len(messages) and messages[system_end].get("role") == "system":
+            system_end += 1
 
-        # Keep the task instructions and newest conversation that fits the budget.
-        base = ([system_msg] if system_msg else []) + preserved[1:]
+        base = list(messages[:system_end])
+        rest = list(messages[system_end:])
+        if not rest:
+            return
+
         recent = rest[-10:]
         budget = max(0, self.max_tokens - self.reserved_tokens)
-        while recent and sum(self._context._estimate_tokens(message) for message in [*base, *recent]) > budget:
-            recent.pop(0)
-        removed_count = len(rest) - len(recent)
+        base_tokens = sum(self._context._estimate_tokens(m) for m in base)
 
+        # Pop oldest turns, but NEVER drop the newest message (e.g., latest tool observation).
+        while len(recent) > 1 and base_tokens + sum(self._context._estimate_tokens(m) for m in recent) > budget:
+            recent.pop(0)
+
+        # If even the single newest message exceeds remaining budget, truncate its content cleanly.
+        if recent and base_tokens + self._context._estimate_tokens(recent[0]) > budget:
+            remaining_tokens = max(64, budget - base_tokens - 16)
+            max_chars = remaining_tokens * 3
+            newest = dict(recent[-1])
+            content = newest.get("content")
+            if isinstance(content, str) and len(content) > max_chars:
+                marker = "\n... [truncated to fit context window]"
+                keep = max(0, max_chars - len(marker))
+                newest["content"] = content[:keep] + marker
+                recent[-1] = newest
+
+        removed_count = len(rest) - len(recent)
         self._context._messages = [*base, *recent]
 
         logger.debug(f"Compacted context, removed {removed_count} messages")
@@ -246,9 +266,11 @@ class ContextManager:
         logger.debug(f"Restored context snapshot from {snapshot.get('timestamp', 'unknown')}")
 
 
-def count_tokens(text: str) -> int:
-    """Estimate token count for text (rough approximation)."""
-    return len(text) // 4 + 1
+def count_tokens(text: Any) -> int:
+    """Estimate token count for text (conservative approximation)."""
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    return max(len(text), len(text.encode("utf-8"))) // 3 + 1
 
 
 def truncate_to_tokens(messages: List[Dict[str, Any]], max_tokens: int) -> List[Dict[str, Any]]:

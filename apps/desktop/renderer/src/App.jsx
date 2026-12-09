@@ -1,15 +1,15 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { request, streamChat, connection, normalizeEngineUrl } from "./services/api";
 import Connectors from "./Connectors";
 import Models from "./Models";
-import OmniMode from "./OmniMode";
+import OmniMode, { defaultOmniState } from "./OmniMode";
 import ModelPicker from "./ModelPicker";
 import logo from "./assets/logo.svg";
 import ResponseContent from "./ResponseContent";
-import { downloadText } from "./services/download";
+import { downloadBase64, downloadText } from "./services/download";
 import { desktopConnection } from "./services/desktop";
 import Personalization, { loadAppearance } from "./Personalization";
-import TeachMode from "./TeachMode";
+import TeachMode, { defaultTeachState } from "./TeachMode";
 const iconPaths = {
   Chat: "M4 4h16v12H9l-5 4z", Tasks: "m5 6 2 2 4-4M13 6h7M5 13h15M5 19h15",
   Agents: "M8 4h8v5H8zM4 15h5v5H4zM15 15h5v5h-5zM12 9v3M6 15v-3h12v3",
@@ -45,28 +45,57 @@ export default function App() {
   }, [appearance]);
   const [dialog, setDialog] = useState(null);
   function ask(title, value = "", description = "") {
-    return new Promise((resolve) => setDialog({ title, value, description, resolve }));
+    return new Promise((resolve) =>
+      setDialog((prev) => {
+        prev?.resolve?.(null);
+        return { title, value, description, resolve };
+      }),
+    );
   }
+  useEffect(() => {
+    if (!dialog) return;
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        dialog.resolve(null);
+        setDialog(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dialog]);
 
   const [view, setView] = useState("Chat"),
     [error, setError] = useState(window.omnidevStartupError || ""),
-    [busy, setBusy] = useState(false),
+    [busyCount, setBusyCount] = useState(0),
+    [streamingSessionId, setStreamingSessionId] = useState(""),
     [online, setOnline] = useState(false);
+  const busy = busyCount > 0;
+  const chatStreaming = Boolean(streamingSessionId);
+  const chatAbortRef = useRef(null);
   const [providers, setProviders] = useState([]),
     [provider, setProvider] = useState("builtin"),
     [model, setModel] = useState("auto");
+  const [agentProvider, setAgentProvider] = useState("builtin"),
+    [agentModel, setAgentModel] = useState("auto");
+  const [teachState, setTeachState] = useState(defaultTeachState),
+    [omniState, setOmniState] = useState(defaultOmniState);
   const [agents, setAgents] = useState([]),
     [agent, setAgent] = useState(""),
     [tasks, setTasks] = useState([]),
-    [task, setTask] = useState(null);
+    [task, setTask] = useState(null),
+    [openSteps, setOpenSteps] = useState({});
   const [projects, setProjects] = useState([]),
     [project, setProject] = useState(""),
     [sessions, setSessions] = useState([]),
     [session, setSession] = useState(""),
     [messages, setMessages] = useState([]),
     [input, setInput] = useState("");
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
   const [files, setFiles] = useState([]),
     [directory, setDirectory] = useState("."),
+    [dirInput, setDirInput] = useState("."),
     [file, setFile] = useState(""),
     [content, setContent] = useState(""),
     [dirty, setDirty] = useState(false);
@@ -82,15 +111,36 @@ export default function App() {
     [token, setToken] = useState(sessionStorage.getItem("omnidev-token") || "");
   async function act(fn) {
     setError("");
-    setBusy(true);
+    setBusyCount((c) => c + 1);
     try {
       return await fn();
     } catch (e) {
-      setError(e.message);
+      if (e?.name !== "AbortError") setError(e.message || "Request failed.");
     } finally {
-      setBusy(false);
+      setBusyCount((c) => Math.max(0, c - 1));
     }
   }
+  useEffect(() => {
+    const onGlobalKeyDown = (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setView("Chat");
+        setShowThreads(true);
+        setTimeout(() => document.getElementById("thread-search")?.focus(), 0);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, []);
+  useEffect(() => {
+    if (!dirty && !chatStreaming) return;
+    const onBeforeUnload = (event) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty, chatStreaming]);
   async function refresh() {
     await request("/health/").then(() => setOnline(true)).catch(error => { setOnline(false); throw error; });
     const [p, a, t, s, j, w] = await Promise.all([
@@ -110,33 +160,55 @@ export default function App() {
     setTerminal(w.terminal_enabled);
   }
   useEffect(() => {
-    if (window.omnidevStartupError) {
-      setError(window.omnidevStartupError);
-      return;
-    }
-    act(refresh);
     const reconnect = () => refresh().catch((e) => setError(e.message));
     window.addEventListener("online", reconnect);
+    if (window.omnidevStartupError) {
+      setError(window.omnidevStartupError);
+    } else {
+      act(refresh);
+    }
     return () => window.removeEventListener("online", reconnect);
   }, []);
   useEffect(() => {
     if (view !== "Tasks") return;
-    const timer = setInterval(() => {
-      request("/tasks/")
-        .then((t) => setTasks(t.tasks))
-        .catch((e) => setError(e.message));
-      if (task)
-        request(`/tasks/${task.task.id}`)
-          .then(setTask)
-          .catch((e) => setError(e.message));
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [view, task?.task.id]);
+    let active = true;
+    let timerId = null;
+    let controller = null;
+    const selectedTaskId = task?.task?.id;
+    const isTerminal = ["completed", "failed", "cancelled"].includes(task?.task?.status);
+
+    async function poll() {
+      controller = new AbortController();
+      try {
+        const listData = await request("/tasks/", "GET", undefined, { signal: controller.signal });
+        if (!active) return;
+        setTasks(listData.tasks);
+        if (selectedTaskId && !isTerminal) {
+          const detailData = await request(`/tasks/${selectedTaskId}`, "GET", undefined, { signal: controller.signal });
+          if (!active) return;
+          setTask((current) => (current?.task?.id === selectedTaskId ? detailData : current));
+        }
+      } catch (e) {
+        if (active && e?.name !== "AbortError") setError(e.message);
+      } finally {
+        if (active) timerId = setTimeout(poll, 1500);
+      }
+    }
+    timerId = setTimeout(poll, 1500);
+    return () => {
+      active = false;
+      if (timerId) clearTimeout(timerId);
+      controller?.abort();
+    };
+  }, [view, task?.task?.id, task?.task?.status]);
+  useEffect(() => {
+    if (!project && scope === "project") setScope("session");
+  }, [project, scope]);
   async function loadMemory() {
     const path =
       scope === "project"
-        ? `/memory/project/${project}`
-        : "/memory/session" + (session ? "?session_id=" + session : "");
+        ? `/memory/project/${encodeURIComponent(project)}`
+        : "/memory/session" + (session ? "?session_id=" + encodeURIComponent(session) : "");
     const [m, p] = await Promise.all([
       request(path),
       request("/memory/preference"),
@@ -147,38 +219,52 @@ export default function App() {
   useEffect(() => {
     if (view === "Memory" && (scope !== "project" || project)) act(loadMemory);
   }, [view, scope, project, session]);
-  async function newSession() {
+  async function newSession(initialName) {
     const s = await request("/sessions", "POST", {
-      name: input.slice(0, 70) || "New conversation",
+      name: (initialName || input).slice(0, 70) || "New conversation",
     });
     setSession(s.id);
+    sessionRef.current = s.id;
     setMessages([]);
     setSessions((prev) => [s, ...prev]);
     return s.id;
   }
   async function send(e) {
     e.preventDefault();
-    if (!input.trim() || busy) return;
+    if (!input.trim() || chatStreaming) return;
     if (!model.trim()) { setError("Choose a model before sending a message."); return; }
+    const draftInput = input;
+    const draftAttachment = attachment;
+    let fence = "```";
+    if (draftAttachment) {
+      const runs = draftAttachment.content.match(/`+/g) || [];
+      const longest = runs.reduce((max, item) => Math.max(max, item.length), 2);
+      fence = "`".repeat(longest + 1);
+    }
     const text =
-      input +
-      (attachment
-        ? `\n\nFile: ${attachment.name}\n\`\`\`\n${attachment.content}\n\`\`\``
+      draftInput +
+      (draftAttachment
+        ? `\n\nFile: ${draftAttachment.name}\n${fence}\n${draftAttachment.content}\n${fence}`
         : "");
-    setAttachment(null);
-    setInput("");
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+    let messagesUpdated = false;
     await act(async () => {
-      let id = session || (await newSession());
+      let id = session || (await newSession(draftInput));
+      setStreamingSessionId(id);
       const history = [...messages.filter((m) => m.content?.trim()), { role: "user", content: text }];
-      setMessages([...history, { role: "assistant", content: "" }]);
-      await request(`/sessions/${id}`, "PUT", { messages: history });
+      setAttachment(null);
+      setInput("");
+      if (sessionRef.current === id) setMessages([...history, { role: "assistant", content: "" }]);
+      messagesUpdated = true;
+      await request(`/sessions/${encodeURIComponent(id)}`, "PUT", { messages: history });
       let response = "";
       try {
         const instruction = {
           ask: "Answer the user's question. Explain clearly and do not claim to have executed tools.",
           plan: "Create a concrete implementation plan with steps, risks and verification. Do not implement or claim tool execution.",
           code: "Help implement the user's request with usable code and verification commands. Chat has no execution tools; suggest Tasks for execution.",
-        }[appearance.mode];
+        }[appearance.mode] || "Answer the user's question clearly.";
         await streamChat(
           {
             provider,
@@ -194,14 +280,30 @@ export default function App() {
           },
           (chunk) => {
             response += chunk;
-            setMessages([...history, { role: "assistant", content: response }]);
+            if (sessionRef.current === id) {
+              setMessages([...history, { role: "assistant", content: response }]);
+            }
           },
+          { signal: controller.signal },
         );
         if (!response.trim()) throw new Error("The model returned an empty reply. Choose another chat model or shorten your conversation.");
+      } catch (streamError) {
+        if (streamError?.name !== "AbortError") throw streamError;
       } finally {
         const updated = response ? [...history, { role: "assistant", content: response }] : history;
-        setMessages(updated);
-        await request(`/sessions/${id}`, "PUT", { messages: updated });
+        if (sessionRef.current === id) setMessages(updated);
+        try {
+          await request(`/sessions/${encodeURIComponent(id)}`, "PUT", { messages: updated });
+        } catch {
+          /* Preserve primary stream error if saving failed after disconnect/deletion. */
+        }
+        if (chatAbortRef.current === controller) chatAbortRef.current = null;
+        setStreamingSessionId("");
+      }
+    }).catch(() => {
+      if (!messagesUpdated) {
+        setInput(draftInput);
+        setAttachment(draftAttachment);
       }
     });
   }
@@ -209,6 +311,7 @@ export default function App() {
     const f = await request("/files?path=" + encodeURIComponent(path));
     setFiles(f.items);
     setDirectory(path);
+    setDirInput(path);
   }
   async function openFile(path) {
     if (dirty && !(await ask("Discard unsaved edits?", null))) return;
@@ -273,20 +376,12 @@ export default function App() {
     setDirty(false);
   }
 
-  async function downloadWorkspaceFile(path) {
+  async function downloadWorkspaceFile(path, inMemoryText = null) {
+    if (inMemoryText !== null) {
+      return downloadText(path, inMemoryText);
+    }
     const asset = await request("/file/base64?path=" + encodeURIComponent(path));
-    const binary = atob(asset.content_base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-    const blob = new Blob([bytes], { type: asset.media_type || "application/octet-stream" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = path.split("/").pop() || "workspace-file";
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
+    return downloadBase64(path, asset.content_base64, asset.media_type);
   }
 
   async function makeTask(e) {
@@ -446,7 +541,10 @@ export default function App() {
               }
             })}
             {button("Refresh", refresh)}
-            <button className="theme-toggle" aria-label="Toggle theme" title="Toggle light and dark" onClick={() => setAppearance({ ...appearance, theme: appearance.theme === "dark" ? "light" : "dark" })}>◐</button>
+            <button className="theme-toggle" aria-label="Toggle theme" title="Toggle light and dark" onClick={() => {
+              const effectiveDark = appearance.theme === "dark" || (appearance.theme === "system" && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+              setAppearance({ ...appearance, theme: effectiveDark ? "light" : "dark" });
+            }}>◐</button>
           </div>
         </header>
         {error && (
@@ -461,10 +559,10 @@ export default function App() {
             <div className={"chat-workspace" + (showThreads ? " threads-open" : "")}>
               <div className="conversation-sidebar" role="navigation" aria-label="Conversations">
                 <div className="conversation-sidebar-heading"><strong>Conversations</strong><span>{sessions.length}</span><button className="close-threads" aria-label="Close conversations" onClick={() => setShowThreads(false)}>×</button></div>
-                <button className="new-conversation" disabled={busy} onClick={() => { setSession(""); setMessages([]); setInput(""); setShowThreads(false); }}>+ New conversation</button>
+                <button className="new-conversation" disabled={busy || chatStreaming} onClick={() => { setSession(""); setMessages([]); setInput(""); setShowThreads(false); }}>+ New conversation</button>
                 <input id="thread-search" aria-label="Search threads" placeholder="Search conversations…" value={threadSearch} onChange={e => setThreadSearch(e.target.value)} />
                 <div className="conversation-list">
-                  {sessions.filter(s => s.name.toLowerCase().includes(threadSearch.toLowerCase())).map(s => <button key={s.id} className={String(session) === String(s.id) ? "selected" : ""} aria-current={String(session) === String(s.id) ? "page" : undefined} disabled={busy} onClick={() => act(async () => { const saved = await request(`/sessions/${s.id}`); setSession(s.id); setMessages(saved.messages); setShowThreads(false); })}><Icon name="Chat" /><span>{s.name}</span></button>)}
+                  {sessions.filter(s => s.name.toLowerCase().includes(threadSearch.toLowerCase())).map(s => <button key={s.id} className={String(session) === String(s.id) ? "selected" : ""} aria-current={String(session) === String(s.id) ? "page" : undefined} disabled={busy || chatStreaming} onClick={() => act(async () => { const saved = await request(`/sessions/${encodeURIComponent(s.id)}`); setSession(s.id); setMessages(saved.messages); setShowThreads(false); })}><Icon name="Chat" /><span>{s.name}</span></button>)}
                   {!sessions.length && <p>Your conversations will appear here.</p>}
                   {!!sessions.length && !sessions.some(s => s.name.toLowerCase().includes(threadSearch.toLowerCase())) && <p>No matching conversations.</p>}
                 </div>
@@ -475,9 +573,9 @@ export default function App() {
                   <button className="threads-toggle" aria-label="Toggle conversations" aria-expanded={showThreads} onClick={() => setShowThreads(!showThreads)}><Icon name="Chat" /></button>
                   <span>{sessions.find(s => String(s.id) === String(session))?.name || "New conversation"}</span>
                   <div className="conversation-actions">
-                    {button("Create folder", async () => { const path = await ask("Folder path relative to workspace"); if (path) await request("/directories", "POST", { path }); })}
+                    {button("Create folder", async () => { const name = await ask("Folder path inside current workspace"); if (name) { const path = directory === "." ? name : `${directory}/${name}`; await request("/directories", "POST", { path }); } })}
                     {messages.length > 0 && button("↓ Download chat", () => downloadText("omnidev-conversation.md", messages.map(m => `## ${m.role}\n\n${m.content}`).join("\n\n"), "text/markdown;charset=utf-8"))}
-                    {session && button("Delete conversation", async () => { if (!(await ask("Delete this conversation?", null))) return; await request(`/sessions/${session}`, "DELETE"); setSession(""); setMessages([]); await refresh(); })}
+                    {session && button("Delete conversation", async () => { if (chatStreaming || !(await ask("Delete this conversation?", null))) return; await request(`/sessions/${encodeURIComponent(session)}`, "DELETE"); setSession(""); setMessages([]); await refresh(); })}
                   </div>
                 </div>
               <div className="messages">
@@ -571,13 +669,25 @@ export default function App() {
                     <option value="concise">Concise</option>
                     <option value="detailed">Detailed</option>
                   </select>
-                  <button
-                    className="send"
-                    aria-label="Send message"
-                    disabled={busy || !input.trim() || !model.trim()}
-                  >
-                    {busy ? "···" : "↑"}
-                  </button>
+                  {chatStreaming ? (
+                    <button
+                      type="button"
+                      className="send"
+                      aria-label="Stop generating"
+                      title="Stop generating"
+                      onClick={() => chatAbortRef.current?.abort()}
+                    >
+                      ■
+                    </button>
+                  ) : (
+                    <button
+                      className="send"
+                      aria-label="Send message"
+                      disabled={busy || !input.trim() || !model.trim()}
+                    >
+                      ↑
+                    </button>
+                  )}
                 </div>
                 <div className="composer-models">
                 <ModelPicker
@@ -595,9 +705,9 @@ export default function App() {
               </div>
             </div>
           )}
-          {view === "Teach" && <TeachMode provider={provider} model={model} onSetup={() => setView("Models")} />}
+          {view === "Teach" && <TeachMode provider={provider} model={model} onSetup={() => setView("Models")} state={teachState} setState={setTeachState} act={act} />}
           {view === "OmniMode" && (
-            <OmniMode agents={agents} providers={providers} act={act} busy={busy} onSetup={() => setView("Models")} />
+            <OmniMode agents={agents} providers={providers} act={act} busy={busy} onSetup={() => setView("Models")} state={omniState} setState={setOmniState} />
           )}
           {view === "Agents" && (
             <>
@@ -606,17 +716,22 @@ export default function App() {
                 className="form"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const f = new FormData(e.currentTarget);
+                  const form = e.currentTarget;
+                  const f = new FormData(form);
                   act(async () => {
+                    if (!agentProvider || !agentModel.trim()) {
+                      throw new Error("Configure a provider and choose a model before creating an agent.");
+                    }
                     await request("/agents/", "POST", {
                       name: f.get("name"),
-                      provider: f.get("provider"),
-                      model: f.get("model"),
+                      provider: agentProvider,
+                      model: agentModel.trim(),
                       description: f.get("description") || null,
                       tool_names: f.getAll("tools"),
                       max_steps: Number(f.get("max_steps") || 25),
                       system_prompt: f.get("system_prompt") || "Plan the task, use tools to implement it, run tests and fix failures before COMPLETE. Use THOUGHT, ACTION: tool_name {JSON}, COMPLETE: summary.",
                     });
+                    form.reset();
                     await refresh();
                   });
                 }}
@@ -640,10 +755,10 @@ export default function App() {
                 <ModelPicker
                   onSetup={() => setView("Models")}
                   providers={providers}
-                  provider={provider}
-                  model={model}
-                  onProvider={setProvider}
-                  onModel={setModel}
+                  provider={agentProvider}
+                  model={agentModel}
+                  onProvider={setAgentProvider}
+                  onModel={setAgentModel}
                   busy={busy}
                   form
                 />
@@ -654,9 +769,6 @@ export default function App() {
                     "read_file",
                     "list_files",
                     "write_file",
-                    "git_status",
-                    "git_diff",
-                    "git_commit",
                     ...(terminal ? ["shell"] : []),
                   ].map((t) => (
                     <label key={t}>
@@ -674,7 +786,7 @@ export default function App() {
                     </label>
                   ))}
                 </fieldset>
-                <button disabled={busy}>Create agent</button>
+                <button disabled={busy || !providers.some((p) => p.configured) || !agentModel.trim()}>Create agent</button>
               </form>
               <div className="cards">
                 {agents.map((a) => (
@@ -779,12 +891,23 @@ export default function App() {
                     {button("↓ Download task", () => downloadText("omnidev-task.json", JSON.stringify(task, null, 2), "application/json"))}
                     <pre>{task.task.result || task.task.error}</pre>
                     <h3>Execution history</h3>
-                    <div className="activity-timeline">{task.steps.map((s, i) => (
-                      <details key={i} open={i === task.steps.length - 1}>
-                        <summary><span>{s.kind}</span> {s.tool_name || (s.kind === "state" ? "State transition" : "Planning")} <time>{new Date(s.created_at).toLocaleTimeString()}</time></summary>
-                        <pre>{s.content}</pre>
-                      </details>
-                    ))}</div>
+                    <div className="activity-timeline">{task.steps.map((s, i) => {
+                      const stepKey = `${task.task.id}:${i}`;
+                      const isOpen = openSteps[stepKey] ?? (i === task.steps.length - 1);
+                      return (
+                        <details
+                          key={stepKey}
+                          open={isOpen}
+                          onToggle={(e) => {
+                            const opened = e.currentTarget.open;
+                            setOpenSteps((prev) => ({ ...prev, [stepKey]: opened }));
+                          }}
+                        >
+                          <summary><span>{s.kind}</span> {s.tool_name || (s.kind === "state" ? "State transition" : "Planning")} <time>{new Date(s.created_at).toLocaleTimeString()}</time></summary>
+                          <pre>{s.content}</pre>
+                        </details>
+                      );
+                    })}</div>
                   </>
                 ) : (
                   <p className="empty">Select a task to follow its progress.</p>
@@ -798,26 +921,26 @@ export default function App() {
                 <div className="toolbar">
                   <input
                     aria-label="Directory"
-                    value={directory}
-                    onChange={(e) => setDirectory(e.target.value)}
+                    value={dirInput}
+                    onChange={(e) => setDirInput(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") act(() => listFiles(dirInput)); }}
                   />
-                  {button("Open", () => listFiles(directory))}
+                  {button("Open", () => listFiles(dirInput))}
                   <label className="import-button">
                     Import files
                     <input type="file" multiple onChange={importFiles} aria-label="Import files into workspace" />
                   </label>
-                  {button("Up", () =>
-                    listFiles(
-                      directory.includes("/")
-                        ? directory.split("/").slice(0, -1).join("/") || "."
-                        : ".",
-                    ),
-                  )}
+                  {button("Up", () => {
+                    const cleaned = directory.replace(/\\/g, "/").replace(/\/+$/, "");
+                    const parent = cleaned.includes("/") ? cleaned.split("/").slice(0, -1).join("/") || "." : ".";
+                    return listFiles(parent);
+                  })}
                   {button("New file", async () => {
+                    if (dirty && !(await ask("Discard unsaved edits before creating a new file?", null))) return;
                     const name = await ask("File name inside the current folder");
                     if (name) {
                       const path = directory === "." ? name : `${directory}/${name}`;
-                      await request("/file", "PUT", { path, content: "" });
+                      await request("/file", "PUT", { path, content: "", overwrite: false });
                       await listFiles(directory);
                       await openFile(path);
                     }
@@ -853,7 +976,7 @@ export default function App() {
                     {file || "Select a file"}
                     {dirty ? " •" : ""}
                   </strong>
-                  <button type="button" disabled={!file || busy} onClick={() => act(() => downloadWorkspaceFile(file))}>↓ Download file</button>
+                  <button type="button" disabled={!file || busy} onClick={() => act(() => downloadWorkspaceFile(file, dirty && !imagePreview ? content : null))}>↓ Download file</button>
                   <button type="button" disabled={!file || busy || Boolean(imagePreview)} onClick={() => act(async () => {
                     await request("/file", "PUT", { path: file, content });
                     setDirty(false);
@@ -889,10 +1012,15 @@ export default function App() {
                   const form = e.currentTarget;
                   const command = new FormData(form).get("command");
                   act(async () => {
-                    const result = await request("/terminal", "POST", {
-                      command,
-                      path: directory,
-                    });
+                    const result = await request(
+                      "/terminal",
+                      "POST",
+                      {
+                        command,
+                        path: directory,
+                      },
+                      { timeoutMs: 130000 },
+                    );
                     setOutput(
                       (prev) =>
                         prev +
@@ -978,17 +1106,17 @@ export default function App() {
               </div>
               {button("↓ Download memory", () => downloadText(`omnidev-${scope}-memory.json`, JSON.stringify(scope === "preference" ? preferences : memories, null, 2), "application/json"))}
               {(scope === "preference" ? preferences : memories).map((m) => (
-                <article key={m.key}>
+                <article key={`${m.category || scope}:${m.key}`}>
                   <h3>{m.key}</h3>
-                  <pre>{m.value || JSON.stringify(m.data)}</pre>
+                  <pre>{m.value || (m.data != null ? JSON.stringify(m.data, null, 2) : "")}</pre>
                   {button("Delete", async () => {
                     await request(
                       scope === "project"
-                        ? `/memory/project/${project}/${encodeURIComponent(m.key)}`
+                        ? `/memory/project/${encodeURIComponent(project)}/${encodeURIComponent(m.key)}`
                         : scope === "preference"
-                          ? `/memory/preference/${m.category}/${encodeURIComponent(m.key)}`
+                          ? `/memory/preference/${encodeURIComponent(m.category)}/${encodeURIComponent(m.key)}`
                           : `/memory/session/${encodeURIComponent(m.key)}` +
-                            (session ? "?session_id=" + session : ""),
+                            (session ? "?session_id=" + encodeURIComponent(session) : ""),
                       "DELETE",
                     );
                     await loadMemory();

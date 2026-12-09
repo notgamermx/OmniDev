@@ -27,6 +27,10 @@ shutil.copytree(
 )
 if (ROOT / "build").exists():
     shutil.rmtree(ROOT / "build")
+out_dir = args.output.resolve()
+out_dir.mkdir(parents=True, exist_ok=True)
+for stale_wheel in out_dir.glob("omnidev-*.whl"):
+    stale_wheel.unlink(missing_ok=True)
 subprocess.run(
     [
         sys.executable,
@@ -36,7 +40,7 @@ subprocess.run(
         "--no-deps",
         ".",
         "-w",
-        str(args.output.resolve()),
+        str(out_dir),
     ],
     cwd=ROOT,
     check=True,

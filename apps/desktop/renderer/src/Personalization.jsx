@@ -8,24 +8,28 @@ export const defaults = {
   style: "balanced",
   mode: "ask",
 };
+export const appearanceOptions = {
+  theme: ["light", "dark", "system"],
+  accent: ["terracotta", "cobalt", "graphite"],
+  density: ["comfortable", "compact"],
+  font: ["system", "serif", "mono"],
+  motion: ["full", "reduced"],
+  style: ["balanced", "concise", "detailed"],
+  mode: ["ask", "plan", "code"],
+};
 export function loadAppearance() {
   try {
     const saved = JSON.parse(localStorage.getItem("omnidev-appearance") || "{}");
-    return { ...defaults, ...saved, accent: ["terracotta", "cobalt", "graphite"].includes(saved.accent) ? saved.accent : "terracotta" };
+    const validated = { ...defaults };
+    for (const [key, allowed] of Object.entries(appearanceOptions)) {
+      if (allowed.includes(saved?.[key])) validated[key] = saved[key];
+    }
+    return validated;
   } catch {
-    return defaults;
+    return { ...defaults };
   }
 }
 export default function Personalization({ value, onChange }) {
-  const options = {
-    theme: ["light", "dark", "system"],
-    accent: ["terracotta", "cobalt", "graphite"],
-    density: ["comfortable", "compact"],
-    font: ["system", "serif", "mono"],
-    motion: ["full", "reduced"],
-    style: ["balanced", "concise", "detailed"],
-    mode: ["ask", "plan", "code"],
-  };
   return (
     <div className="settings-page">
       <span className="eyebrow">PREFERENCES</span>
@@ -35,7 +39,7 @@ export default function Personalization({ value, onChange }) {
         the model’s next reply.
       </p>
       <div className="personalization-grid">
-        {Object.entries(options).map(([key, values]) => (
+        {Object.entries(appearanceOptions).map(([key, values]) => (
           <article key={key}>
             <h3>
               {key === "style"

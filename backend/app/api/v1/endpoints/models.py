@@ -1,7 +1,8 @@
 """Built-in provider setup and model routing, shared by desktop, web and CLI."""
 
+import re
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, SecretStr, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from app.core.config import settings
 from app.services.connector_service import (
     load_connectors,
@@ -23,6 +24,16 @@ router = APIRouter(prefix="/models")
 class Credentials(BaseModel):
     api_key: SecretStr = SecretStr("")
     account_id: str = Field(default="", max_length=200)
+
+    @field_validator("account_id")
+    @classmethod
+    def valid_account_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cleaned):
+            raise ValueError(
+                "Account ID must contain only letters, digits, underscores, or hyphens"
+            )
+        return cleaned
 
 
 class Route(BaseModel):

@@ -1,6 +1,16 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { request } from "./services/api";
 import { downloadText } from "./services/download";
+
+function safeExternalUrl(value) {
+  if (!value) return "";
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.toString() : "";
+  } catch {
+    return "";
+  }
+}
 
 export default function Models({ act, refresh, busy }) {
   const [providers, setProviders] = useState([]);
@@ -8,6 +18,7 @@ export default function Models({ act, refresh, busy }) {
   const [models, setModels] = useState([]);
   const [routes, setRoutes] = useState([]);
   const [search, setSearch] = useState("");
+  const initializedRef = useRef(false);
 
   async function load() {
     const [availableProviders, pool] = await Promise.all([
@@ -16,8 +27,11 @@ export default function Models({ act, refresh, busy }) {
     ]);
     setProviders(availableProviders);
     setRoutes(pool.routes);
-    if (!availableProviders.find(item => item.id === selected)?.configured) {
-      setSelected(availableProviders.find(item => item.configured && item.id !== "ollama")?.id || selected);
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      if (!availableProviders.find(item => item.id === selected)?.configured) {
+        setSelected(availableProviders.find(item => item.configured && item.id !== "ollama")?.id || selected);
+      }
     }
     await refresh();
   }
@@ -101,8 +115,10 @@ export default function Models({ act, refresh, busy }) {
           {current && <>
             <p>
               <span className="badge">{current.tier.replaceAll("_", " ")}</span>
-              {current.configured ? "Provider configured" : "Provider setup needed"} ·{" "}
-              <a href={current.signup_url} target="_blank" rel="noreferrer">Provider website ↗</a>
+              {current.configured ? "Provider configured" : "Provider setup needed"}
+              {safeExternalUrl(current.signup_url) && <> ·{" "}
+                <a href={safeExternalUrl(current.signup_url)} target="_blank" rel="noopener noreferrer">Provider website ↗</a>
+              </>}
             </p>
             <form className="form" key={selected} onSubmit={event => {
               event.preventDefault();
@@ -112,7 +128,7 @@ export default function Models({ act, refresh, busy }) {
                 API key
                 <input aria-label="Provider API key" name="key" type="password" autoComplete="off" placeholder="Blank keeps a saved key" />
               </label>
-              {current.account_id_required && <label>Account ID<input name="account" required /></label>}
+              {current.account_id_required && <label>Account ID<input name="account" required={!current.configured} placeholder={current.configured ? "Blank keeps saved account ID" : "Cloudflare account ID"} /></label>}
               <div className="toolbar">
                 <button disabled={busy}>Save key & discover models</button>
                 <button disabled={busy} type="button" onClick={() => act(async () => {

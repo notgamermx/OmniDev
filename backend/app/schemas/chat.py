@@ -17,16 +17,17 @@ class Role(str, Enum):
 class ChatMessageSchema(BaseModel):
     """A chat message in a conversation."""
     role: Role = Field(..., description="Role of the message author")
-    content: str = Field(..., description="Content of the message")
-    name: Optional[str] = Field(None, description="Name of the contributor")
+    content: str = Field(..., max_length=500_000, description="Content of the message")
+    name: Optional[str] = Field(None, max_length=128, description="Name of the contributor")
 
 
 class ChatCompletionRequest(BaseModel):
     """Request body for chat completion endpoint."""
-    provider: str = Field(..., description="AI provider name (e.g., 'openai', 'anthropic')")
-    model: str = Field(..., description="Model name to use")
+    provider: str = Field(..., min_length=1, max_length=100, description="AI provider name (e.g., 'openai', 'anthropic')")
+    model: str = Field(..., min_length=1, max_length=300, description="Model name to use")
     messages: List[ChatMessageSchema] = Field(
         ...,
+        max_length=500,
         description="List of messages in the conversation"
     )
     temperature: float = Field(

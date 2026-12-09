@@ -1,14 +1,16 @@
 """Project service for managing projects and workspaces."""
+import asyncio
 import logging
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional, List
 
 from sqlalchemy import select, delete
 
-from app.database.session import SessionLocal
-from app.models.metadata import Project, Workspace
+from app.core.config import settings
 from app.core.security import resolve_within_root
+from app.database.session import SessionLocal
+from app.models.memory import ProjectMemory, ProjectUnderstanding
+from app.models.metadata import Project, Workspace
 from app.services.event_bus import EventBus
 
 logger = logging.getLogger(__name__)
@@ -28,6 +30,9 @@ class ProjectService:
         finally:
             db.close()
 
+    async def _run_db(self, operation):
+        return await asyncio.to_thread(self._with_db, operation)
+
     async def create_project(self, name: str, description: Optional[str] = None) -> Project:
         """Create a new project."""
         def op(db):
@@ -43,9 +48,8 @@ class ProjectService:
             logger.info(f"Created project: {project.id} - {project.name}")
             return project
 
-        project = self._with_db(op)
+        project = await self._run_db(op)
 
-        # Publish project created event
         await self.event_bus.publish("project.created", {
             "project_id": project.id,
             "project_name": project.name,
@@ -56,13 +60,13 @@ class ProjectService:
         """Get a project by ID."""
         def op(db):
             return db.execute(select(Project).where(Project.id == project_id)).scalar_one_or_none()
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def list_projects(self) -> List[Project]:
         """List all projects."""
         def op(db):
             return db.execute(select(Project).order_by(Project.name)).scalars().all()
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def update_project(self, project_id: int, name: Optional[str] = None, description: Optional[str] = None) -> Optional[Project]:
         """Update a project."""
@@ -78,22 +82,23 @@ class ProjectService:
             db.commit()
             db.refresh(project)
             return project
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def delete_project(self, project_id: int) -> bool:
-        """Delete a project and its workspaces."""
+        """Delete a project, its workspaces, and its project-scoped memory."""
         def op(db):
-            # Delete associated workspaces first
-            db.execute(delete(Workspace).where(Workspace.project_id == project_id))
             result = db.execute(select(Project).where(Project.id == project_id))
             project = result.scalar_one_or_none()
             if not project:
                 return False
+            db.execute(delete(Workspace).where(Workspace.project_id == project_id))
+            db.execute(delete(ProjectMemory).where(ProjectMemory.project_id == project_id))
+            db.execute(delete(ProjectUnderstanding).where(ProjectUnderstanding.project_id == project_id))
             db.delete(project)
             db.commit()
             logger.info(f"Deleted project: {project_id}")
             return True
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def create_workspace(
         self,
@@ -102,10 +107,11 @@ class ProjectService:
         path: str,
     ) -> Workspace:
         """Create a new workspace within a project."""
-        # Verify project exists
         project = await self.get_project(project_id)
         if not project:
             raise ValueError(f"Project {project_id} does not exist")
+
+        resolve_within_root(settings.PROJECT_ROOT, path)
 
         def op(db):
             workspace = Workspace(
@@ -121,9 +127,8 @@ class ProjectService:
             logger.info(f"Created workspace: {workspace.id} - {name}")
             return workspace
 
-        workspace = self._with_db(op)
+        workspace = await self._run_db(op)
 
-        # Publish workspace created event
         await self.event_bus.publish("workspace.created", {
             "workspace_id": workspace.id,
             "project_id": project_id,
@@ -135,7 +140,7 @@ class ProjectService:
         """Get a workspace by ID."""
         def op(db):
             return db.execute(select(Workspace).where(Workspace.id == workspace_id)).scalar_one_or_none()
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def list_workspaces(self, project_id: Optional[int] = None) -> List[Workspace]:
         """List workspaces, optionally filtered by project."""
@@ -144,7 +149,7 @@ class ProjectService:
             if project_id is not None:
                 query = query.where(Workspace.project_id == project_id)
             return db.execute(query).scalars().all()
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def update_workspace(
         self,
@@ -153,6 +158,9 @@ class ProjectService:
         path: Optional[str] = None,
     ) -> Optional[Workspace]:
         """Update a workspace."""
+        if path is not None:
+            resolve_within_root(settings.PROJECT_ROOT, path)
+
         def op(db):
             workspace = db.execute(select(Workspace).where(Workspace.id == workspace_id)).scalar_one_or_none()
             if not workspace:
@@ -160,17 +168,12 @@ class ProjectService:
             if name is not None:
                 workspace.name = name
             if path is not None:
-                # Validate path stays within root
-                try:
-                    resolve_within_root(Path.cwd(), path)
-                    workspace.path = path
-                except ValueError:
-                    logger.warning(f"Path outside root rejected for workspace {workspace_id}")
+                workspace.path = path
             workspace.updated_at = datetime.now(timezone.utc).isoformat()
             db.commit()
             db.refresh(workspace)
             return workspace
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def delete_workspace(self, workspace_id: int) -> bool:
         """Delete a workspace."""
@@ -182,4 +185,4 @@ class ProjectService:
             db.commit()
             logger.info(f"Deleted workspace: {workspace_id}")
             return True
-        return self._with_db(op)
+        return await self._run_db(op)

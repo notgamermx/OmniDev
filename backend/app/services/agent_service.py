@@ -1,14 +1,15 @@
 """Agent service for managing AI agents."""
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.database.session import SessionLocal
-from app.models.agent import Agent
+from app.models.agent import Agent, Task, TaskStep
 from app.services.llm_providers import has_provider
 from app.services.tool_registry import BuiltInToolRegistry, get_builtin_tool_registry, Permission
 
@@ -28,6 +29,9 @@ class AgentService:
             return operation(db)
         finally:
             db.close()
+
+    async def _run_db(self, operation):
+        return await asyncio.to_thread(self._with_db, operation)
 
     async def create_agent(
         self,
@@ -57,9 +61,16 @@ class AgentService:
         if system_prompt is None:
             system_prompt = self._get_default_system_prompt()
 
-        # Default tools to all enabled tools
+        # Default tools to safe, enabled READ tools (excluding host git_* and offline mock web_search)
         if tool_names is None:
-            tool_names = [t.name for t in self.tool_registry.list_tools() if self.tool_registry.is_enabled(t.name) and t.permission == Permission.READ]
+            tool_names = [
+                t.name
+                for t in self.tool_registry.list_tools()
+                if self.tool_registry.is_enabled(t.name)
+                and t.permission == Permission.READ
+                and not t.name.startswith("git_")
+                and t.name != "web_search"
+            ]
 
         def op(db):
             agent = Agent(
@@ -68,7 +79,7 @@ class AgentService:
                 provider=provider,
                 model=model,
                 system_prompt=system_prompt,
-                tool_names=tool_names,
+                tool_names=list(tool_names),
                 max_steps=max_steps,
                 temperature=temperature,
                 enabled=enabled,
@@ -81,7 +92,7 @@ class AgentService:
             logger.info(f"Created agent {agent.id}: {name}")
             return agent
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     def _get_default_system_prompt(self) -> str:
         """Get the default system prompt for new agents."""
@@ -149,23 +160,26 @@ Work within the project boundaries and respect all constraints.
 
     async def assign_tool(self, agent_id: int, tool_name: str) -> bool:
         """Assign a tool to an agent."""
-        # Verify tool exists
+        # Verify tool exists and is enabled
         tool_def = self.tool_registry.get_tool(tool_name)
         if not tool_def:
             raise ValueError(f"Tool '{tool_name}' not found")
+        if not self.tool_registry.is_enabled(tool_name):
+            raise ValueError(f"Tool '{tool_name}' is disabled")
 
         def op(db):
             agent = db.execute(select(Agent).where(Agent.id == agent_id)).scalar_one_or_none()
             if not agent:
                 return False
 
-            if tool_name not in agent.tool_names:
-                agent.tool_names.append(tool_name)
+            current = list(agent.tool_names or [])
+            if tool_name not in current:
+                agent.tool_names = [*current, tool_name]
                 agent.updated_at = datetime.now(timezone.utc).isoformat()
                 db.commit()
                 logger.info(f"Assigned tool '{tool_name}' to agent {agent_id}")
             return True
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def remove_tool(self, agent_id: int, tool_name: str) -> bool:
         """Remove a tool from an agent."""
@@ -174,13 +188,14 @@ Work within the project boundaries and respect all constraints.
             if not agent:
                 return False
 
-            if tool_name in agent.tool_names:
-                agent.tool_names.remove(tool_name)
+            current = list(agent.tool_names or [])
+            if tool_name in current:
+                agent.tool_names = [t for t in current if t != tool_name]
                 agent.updated_at = datetime.now(timezone.utc).isoformat()
                 db.commit()
                 logger.info(f"Removed tool '{tool_name}' from agent {agent_id}")
             return True
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def update_agent(
         self,
@@ -218,20 +233,24 @@ Work within the project boundaries and respect all constraints.
             db.commit()
             db.refresh(agent)
             return agent
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def delete_agent(self, agent_id: int) -> bool:
-        """Delete an agent."""
+        """Delete an agent and its associated tasks and task steps."""
         def op(db):
             agent = db.execute(select(Agent).where(Agent.id == agent_id)).scalar_one_or_none()
             if not agent:
                 return False
 
+            task_ids = list(db.execute(select(Task.id).where(Task.agent_id == agent_id)).scalars().all())
+            if task_ids:
+                db.execute(delete(TaskStep).where(TaskStep.task_id.in_(task_ids)))
+                db.execute(delete(Task).where(Task.id.in_(task_ids)))
             db.delete(agent)
             db.commit()
             logger.info(f"Deleted agent {agent_id}")
             return True
-        return self._with_db(op)
+        return await self._run_db(op)
 
     def get_agent_config(self, agent_id: int) -> Dict[str, Any]:
         """Get agent configuration for use with providers."""

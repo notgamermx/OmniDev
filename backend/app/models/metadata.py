@@ -36,4 +36,4 @@ class Workspace(Base):
     )
 
 
-__all__ = ["AppMetadata", "Project", "Workspace", "Setting"]
+__all__ = ["AppMetadata", "Project", "Workspace"]

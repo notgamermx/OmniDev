@@ -1,5 +1,7 @@
 """Memory models for session, project, and preference storage."""
 
+import hashlib
+
 from sqlalchemy import String, Text, Integer, Boolean, JSON, Index
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -86,7 +88,8 @@ class ContextRetrieval(Base):
     created_at: Mapped[str] = mapped_column(String(32), nullable=False)
 
     def __repr__(self):
-        return f"<ContextRetrieval session={self.session_id} query_hash={hash(self.query)[:8]}>"
+        digest = hashlib.sha256((self.query or "").encode("utf-8")).hexdigest()[:8]
+        return f"<ContextRetrieval session={self.session_id} query_hash={digest}>"
 
 
 class ProjectUnderstanding(Base):

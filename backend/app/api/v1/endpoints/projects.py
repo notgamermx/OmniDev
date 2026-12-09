@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Path as PathParam, Body
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import settings
 from app.core.security import resolve_within_root
@@ -24,7 +25,10 @@ async def create_project(
 ):
     """Create a new project."""
     service = get_project_service()
-    project = await service.create_project(name=name, description=description)
+    try:
+        project = await service.create_project(name=name, description=description)
+    except IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"Project '{name}' already exists") from exc
     return {
         "id": project.id,
         "name": project.name,
@@ -79,9 +83,12 @@ async def update_project(
 ):
     """Update a project."""
     service = get_project_service()
-    project = await service.update_project(
-        project_id=project_id, name=name, description=description
-    )
+    try:
+        project = await service.update_project(
+            project_id=project_id, name=name, description=description
+        )
+    except IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"Project '{name}' already exists") from exc
     if not project:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
     return {

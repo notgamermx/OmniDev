@@ -14,6 +14,12 @@ from app.core.config import settings
 from app.core.security import resolve_within_root
 from app.database.session import SessionLocal
 from app.models.conversation import Conversation
+from app.services.workspace_history import (
+    compare_snapshot,
+    create_snapshot,
+    restore_snapshot,
+    restore_snapshot_file,
+)
 
 router = APIRouter()
 
@@ -39,20 +45,35 @@ def files(path: str = "."):
     if not directory.is_dir():
         raise HTTPException(404, "Directory not found")
     items = []
-    for item in sorted(
-        directory.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())
-    ):
+    root_resolved = settings.PROJECT_ROOT.resolve()
+    try:
+        entries = list(directory.iterdir())
+    except OSError as exc:
+        raise HTTPException(403, f"Could not read directory: {exc}") from exc
+
+    def _sort_key(p: Path):
+        try:
+            is_dir = p.is_dir()
+        except OSError:
+            is_dir = False
+        return (not is_dir, p.name.lower())
+
+    for item in sorted(entries, key=_sort_key):
         try:
             project_path(str(item))
-        except HTTPException:
+            is_dir = item.is_dir()
+            is_file = item.is_file()
+            size = item.stat().st_size if is_file else None
+            rel_path = item.relative_to(root_resolved).as_posix()
+        except (HTTPException, OSError, ValueError):
             continue
         items.append(
             {
                 "name": item.name,
-                "path": item.relative_to(settings.PROJECT_ROOT.resolve()).as_posix(),
-                "isDirectory": item.is_dir(),
-                "isImage": item.is_file() and item.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"},
-                "size": item.stat().st_size if item.is_file() else None,
+                "path": rel_path,
+                "isDirectory": is_dir,
+                "isImage": is_file and item.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"},
+                "size": size,
             }
         )
     return {"path": path, "items": items}
@@ -74,6 +95,7 @@ def read_file(path: str):
 class FileWrite(BaseModel):
     path: str = Field(min_length=1)
     content: str = Field(max_length=2_000_000)
+    overwrite: bool = True
 
 
 class FileImport(BaseModel):
@@ -131,8 +153,19 @@ def read_file_base64(path: str):
 @router.put("/file")
 def write_file(body: FileWrite):
     file = project_path(body.path)
+    if file.exists() and file.is_dir():
+        raise HTTPException(409, "The destination is a directory.")
+    if not body.overwrite and file.exists():
+        raise HTTPException(409, "A file with that name already exists.")
     file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text(body.content, encoding="utf-8")
+    if body.overwrite:
+        file.write_text(body.content, encoding="utf-8")
+    else:
+        try:
+            with file.open("x", encoding="utf-8") as handle:
+                handle.write(body.content)
+        except FileExistsError as exc:
+            raise HTTPException(409, "A file with that name already exists.") from exc
     return {"path": body.path, "saved": True}
 
 

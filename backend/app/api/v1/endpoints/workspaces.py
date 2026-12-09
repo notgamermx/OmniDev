@@ -21,9 +21,17 @@ async def create_workspace(
 ):
     """Create a new workspace within a project."""
     service = get_project_service()
-    workspace = await service.create_workspace(
-        project_id=project_id, name=name, path=path
-    )
+    try:
+        workspace = await service.create_workspace(
+            project_id=project_id, name=name, path=path
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        if "does not exist" in msg:
+            raise HTTPException(status_code=404, detail=msg) from exc
+        if "project root" in msg:
+            raise HTTPException(status_code=403, detail=msg) from exc
+        raise HTTPException(status_code=400, detail=msg) from exc
     return {
         "id": workspace.id,
         "project_id": workspace.project_id,
@@ -83,9 +91,14 @@ async def update_workspace(
 ):
     """Update a workspace."""
     service = get_project_service()
-    workspace = await service.update_workspace(
-        workspace_id=workspace_id, name=name, path=path
-    )
+    try:
+        workspace = await service.update_workspace(
+            workspace_id=workspace_id, name=name, path=path
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 403 if "project root" in msg else 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
     if not workspace:
         raise HTTPException(status_code=404, detail=f"Workspace {workspace_id} not found")
     return {

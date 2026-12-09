@@ -2,7 +2,8 @@
 
 from typing import List, Optional
 
-from fastapi import APIRouter, Body, HTTPException, Path, BackgroundTasks
+from fastapi import APIRouter, Body, HTTPException, Path
+from sqlalchemy.exc import IntegrityError
 
 from app.services.agent_service import (
     AgentService,
@@ -34,8 +35,8 @@ async def list_agents(enabled_only: bool = True):
                 "temperature": a.temperature,
                 "max_steps": a.max_steps,
                 "enabled": a.enabled,
-                "tool_count": len(a.tool_names),
-                "tool_names": a.tool_names,
+                "tool_count": len(a.tool_names or []),
+                "tool_names": list(a.tool_names or []),
                 "created_at": a.created_at,
                 "updated_at": a.updated_at,
             }
@@ -105,8 +106,10 @@ async def create_agent(
             "created_at": agent.created_at,
             "updated_at": agent.updated_at,
         }
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"Agent '{name}' already exists") from exc
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.get("/{agent_id}", response_model=dict, summary="Get an agent by ID")
@@ -141,7 +144,10 @@ async def get_agent(agent_id: int = Path(..., description="Agent ID")):
 async def list_agent_tools(agent_id: int = Path(..., description="Agent ID")):
     """List all tools available to an agent."""
     service = get_agent_service()
-    tools = await service.list_agent_tools(agent_id)
+    try:
+        tools = await service.list_agent_tools(agent_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return {"agent_id": agent_id, "tools": tools, "count": len(tools)}
 
@@ -153,22 +159,25 @@ async def update_agent(
     description: Optional[str] = Body(None, description="New description"),
     model: Optional[str] = Body(None, description="New model name"),
     system_prompt: Optional[str] = Body(None, description="New system prompt"),
-    max_steps: Optional[int] = Body(None, description="New max steps"),
-    temperature: Optional[float] = Body(None, description="New temperature"),
+    max_steps: Optional[int] = Body(None, ge=1, le=200, description="New max steps"),
+    temperature: Optional[float] = Body(None, ge=0.0, le=2.0, description="New temperature"),
     enabled: Optional[bool] = Body(None, description="Enable/disable agent"),
 ):
     """Update an agent's configuration."""
     service = get_agent_service()
-    agent = await service.update_agent(
-        agent_id=agent_id,
-        name=name,
-        description=description,
-        model=model,
-        system_prompt=system_prompt,
-        max_steps=max_steps,
-        temperature=temperature,
-        enabled=enabled,
-    )
+    try:
+        agent = await service.update_agent(
+            agent_id=agent_id,
+            name=name,
+            description=description,
+            model=model,
+            system_prompt=system_prompt,
+            max_steps=max_steps,
+            temperature=temperature,
+            enabled=enabled,
+        )
+    except IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"Agent '{name}' already exists") from exc
 
     if not agent:
         raise HTTPException(status_code=404, detail=f"Agent {agent_id} not found")
@@ -195,7 +204,12 @@ async def assign_tool(
 ):
     """Assign a tool to an agent."""
     service = get_agent_service()
-    success = await service.assign_tool(agent_id, tool_name)
+    try:
+        success = await service.assign_tool(agent_id, tool_name)
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
     if not success:
         raise HTTPException(status_code=404, detail=f"Agent {agent_id} not found")
@@ -205,7 +219,7 @@ async def assign_tool(
         "agent_id": agent_id,
         "tool_name": tool_name,
         "success": True,
-        "tools": agent.tool_names,
+        "tools": list(agent.tool_names or []),
     }
 
 

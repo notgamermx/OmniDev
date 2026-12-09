@@ -1,7 +1,3 @@
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:2ea63e5dda18fb4ebbc4f56aaf5a573d2600daff7f8b9b4718e615999955a207 -->
-
 # Models, providers and harnesses
 
 ## Built-in model setup
@@ -83,9 +79,6 @@ Both `POST /api/v1/connectors/harnesses/{id}/install` and `/run` require `"appro
 
 ## Appearance and chat behavior
 
-**Settings** saves theme, blue or graphite accent, density, font, motion, response style and default chat mode on the current device. Reduced motion disables transitions and entry animations. Ask, Plan and Code supply different system instructions without granting execution permission. Use **Activity** or an explicitly approved harness to change files through an agent.
+**Settings** saves theme, terracotta/cobalt/graphite accent, density, font, motion, response style and default chat mode on the current device. Reduced motion disables transitions and entry animations. Ask, Plan and Code supply different system instructions without granting execution permission. Use **Activity** or an explicitly approved harness to change files through an agent.
 
 Thread search filters saved conversations. Create folder creates a workspace directory. Attach text includes up to 200 KB in the next model prompt. There is no profile section.
-
-
-<!-- /coderabbit-ai-generated:v1 -->

@@ -86,17 +86,24 @@ class OpenAICompatibleProvider:
         transport: httpx.AsyncBaseTransport | None = None,
         max_retries: int = 2,
     ) -> None:
-        if definition.env_key and not api_key:
+        if definition.env_key and not (api_key and api_key.strip()):
             raise MissingProviderCredential(f"Configure {definition.env_key} to use {definition.name}")
-        if definition.account_id_env and not account_id:
+        if definition.account_id_env and not (account_id and account_id.strip()):
             raise MissingProviderCredential(f"Configure {definition.account_id_env} to use {definition.name}")
-        base_url = definition.base_url.format(account_id=account_id or "")
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        clean_key = api_key.strip() if isinstance(api_key, str) else None
+        clean_account = account_id.strip() if isinstance(account_id, str) else ""
+        base_url = definition.base_url.format(account_id=clean_account)
+        headers = {"Authorization": f"Bearer {clean_key}"} if clean_key else {}
         self.definition = definition
         self.max_retries = max_retries
+        client_timeout = (
+            timeout
+            if isinstance(timeout, httpx.Timeout)
+            else httpx.Timeout(timeout, connect=min(10.0, float(timeout)))
+        )
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/") + "/",
-            timeout=timeout,
+            timeout=client_timeout,
             headers=headers,
             transport=transport,
             trust_env=transport is None,
@@ -161,7 +168,7 @@ class OpenAICompatibleProvider:
             )
             if not rejected:
                 return False
-            if (param == "temperature" or "'temperature'" in message) and payload.get("temperature") == 1.0:
+            if (param == "temperature" or "'temperature'" in message) and payload.get("temperature") in (0.0, 1.0):
                 payload.pop("temperature")
                 return True
             if (param == "max_tokens" or "'max_tokens'" in message) and "max_completion_tokens" in message and "max_tokens" in payload:
@@ -176,8 +183,8 @@ class OpenAICompatibleProvider:
         while attempt <= self.max_retries:
             try:
                 response = await self._client.post(path, json=payload)
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                if attempt >= self.max_retries:
+            except httpx.HTTPError as exc:
+                if attempt >= self.max_retries or not isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)):
                     raise ProviderError(f"Could not connect to {self.definition.name}. Check your network and provider address.") from exc
                 await asyncio.sleep(_retry_after(None, attempt))
                 attempt += 1
@@ -233,41 +240,88 @@ class OpenAICompatibleProvider:
         attempt = 0
         while attempt <= self.max_retries:
             emitted = False
+            retry_delay: float | None = None
+            adapt_retry = False
             try:
                 async with self._client.stream("POST", "chat/completions", json=payload) as response:
                     if response.status_code == 429 and attempt < self.max_retries:
-                        await asyncio.sleep(_retry_after(response.headers.get("Retry-After"), attempt))
-                        attempt += 1
-                        continue
-                    if response.status_code >= 500 and attempt < self.max_retries:
-                        await asyncio.sleep(_retry_after(response.headers.get("Retry-After"), attempt))
-                        attempt += 1
-                        continue
-                    if response.is_error:
-                        await response.aread()
-                    if self._adapt_rejected_options(response, payload):
-                        continue
-                    if response.status_code == 429:
-                        raise ProviderRateLimitError(self._error_message(response))
-                    if response.is_error:
-                        raise ProviderError(self._error_message(response))
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            return
-                        try:
-                            chunk = json.loads(data)
-                        except json.JSONDecodeError as exc:
-                            raise ProviderError("Provider returned an invalid stream event") from exc
-                        if not isinstance(chunk, dict) or "error" in chunk:
-                            raise ProviderError(self._error_message(response, chunk))
-                        emitted = True
-                        yield chunk
+                        retry_delay = _retry_after(response.headers.get("Retry-After"), attempt)
+                    elif response.status_code >= 500 and attempt < self.max_retries:
+                        retry_delay = _retry_after(response.headers.get("Retry-After"), attempt)
+                    else:
+                        if response.is_error:
+                            await response.aread()
+                        if self._adapt_rejected_options(response, payload):
+                            adapt_retry = True
+                        elif response.status_code == 429:
+                            raise ProviderRateLimitError(self._error_message(response))
+                        elif response.is_error:
+                            raise ProviderError(self._error_message(response))
+                        else:
+                            data_lines: list[str] = []
+                            non_sse_lines: list[str] = []
+                            saw_done = False
+
+                            def _flush_event():
+                                if not data_lines:
+                                    return None
+                                joined = "\n".join(data_lines).strip()
+                                data_lines.clear()
+                                if not joined:
+                                    return None
+                                if joined == "[DONE]":
+                                    return "[DONE]"
+                                try:
+                                    chunk = json.loads(joined)
+                                except json.JSONDecodeError as exc:
+                                    raise ProviderError("Provider returned an invalid stream event") from exc
+                                if not isinstance(chunk, dict) or "error" in chunk:
+                                    raise ProviderError(self._error_message(response, chunk))
+                                return chunk
+
+                            async for line in response.aiter_lines():
+                                if not line.strip():
+                                    event_obj = _flush_event()
+                                    if event_obj == "[DONE]":
+                                        saw_done = True
+                                        return
+                                    if event_obj is not None:
+                                        emitted = True
+                                        yield event_obj
+                                    continue
+                                if line.startswith(":"):
+                                    continue
+                                if line.startswith("data:"):
+                                    data_lines.append(line[5:].lstrip())
+                                    continue
+                                if not line.startswith(("event:", "id:", "retry:")):
+                                    non_sse_lines.append(line)
+
+                            # Handle streams that omit a final blank line before EOF
+                            trailing = _flush_event()
+                            if trailing == "[DONE]":
+                                saw_done = True
+                                return
+                            if trailing is not None:
+                                emitted = True
+                                yield trailing
+
+                            if not emitted and not saw_done and non_sse_lines:
+                                raw_body = "\n".join(non_sse_lines).strip()
+                                try:
+                                    parsed_err = json.loads(raw_body)
+                                except ValueError:
+                                    parsed_err = None
+                                raise ProviderError(self._error_message(response, parsed_err))
+                if retry_delay is not None:
+                    await asyncio.sleep(retry_delay)
+                    attempt += 1
+                    continue
+                if adapt_retry:
+                    continue
                 return
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                if emitted or attempt >= self.max_retries:
+            except httpx.HTTPError as exc:
+                if emitted or attempt >= self.max_retries or not isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)):
                     raise ProviderError(f"{self.definition.name} connection was interrupted. Try again or choose another provider.") from exc
                 await asyncio.sleep(_retry_after(None, attempt))
                 attempt += 1
@@ -284,12 +338,22 @@ class CohereProvider(OpenAICompatibleProvider):
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
         response = await self._post("chat", payload)
-        data = response.json()
-        content = data.get("message", {}).get("content", [])
-        text = "".join(item.get("text", "") for item in content if item.get("type") == "text")
-        tokens = data.get("usage", {}).get("tokens", {})
-        prompt_tokens = tokens.get("input_tokens", 0)
-        completion_tokens = tokens.get("output_tokens", 0)
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise ProviderError(f"{self.definition.name} returned invalid JSON. Try another model.") from exc
+        if not isinstance(data, dict):
+            raise ProviderError(f"{self.definition.name} returned an invalid completion.")
+        message = data.get("message") or {}
+        content = message.get("content") or []
+        text = "".join(
+            item.get("text", "")
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        tokens = (data.get("usage") or {}).get("tokens") or {}
+        prompt_tokens = int(tokens.get("input_tokens", 0) or 0)
+        completion_tokens = int(tokens.get("output_tokens", 0) or 0)
         return {
             "id": data.get("id", ""),
             "object": "chat.completion",
@@ -310,38 +374,64 @@ class CohereProvider(OpenAICompatibleProvider):
         async def events() -> AsyncIterator[dict[str, Any]]:
             for attempt in range(self.max_retries + 1):
                 emitted = False
+                retry_delay: float | None = None
                 try:
                     async with self._client.stream("POST", "chat", json=payload) as response:
                         if response.status_code == 429 and attempt < self.max_retries:
-                            await asyncio.sleep(_retry_after(response.headers.get("Retry-After"), attempt))
-                            continue
-                        if response.status_code >= 500 and attempt < self.max_retries:
-                            await asyncio.sleep(_retry_after(response.headers.get("Retry-After"), attempt))
-                            continue
-                        if response.is_error:
-                            await response.aread()
-                        if response.status_code == 429:
-                            raise ProviderRateLimitError(self._error_message(response))
-                        if response.is_error:
-                            raise ProviderError(self._error_message(response))
-                        async for line in response.aiter_lines():
-                            if not line.startswith("data:"):
-                                continue
-                            try:
-                                data = json.loads(line[5:].strip())
-                            except json.JSONDecodeError as exc:
-                                raise ProviderError("Provider returned an invalid stream event") from exc
-                            event_type = data.get("type")
-                            if event_type == "content-delta":
-                                text = data.get("delta", {}).get("message", {}).get("content", {}).get("text", "")
-                                emitted = True
-                                yield {"id": data.get("id", ""), "object": "chat.completion.chunk", "created": int(datetime.now(timezone.utc).timestamp()), "model": payload["model"], "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}
-                            elif event_type == "message-end":
-                                emitted = True
-                                yield {"id": data.get("id", ""), "object": "chat.completion.chunk", "created": int(datetime.now(timezone.utc).timestamp()), "model": payload["model"], "choices": [{"index": 0, "delta": {}, "finish_reason": data.get("delta", {}).get("finish_reason")}]}
+                            retry_delay = _retry_after(response.headers.get("Retry-After"), attempt)
+                        elif response.status_code >= 500 and attempt < self.max_retries:
+                            retry_delay = _retry_after(response.headers.get("Retry-After"), attempt)
+                        else:
+                            if response.is_error:
+                                await response.aread()
+                            if response.status_code == 429:
+                                raise ProviderRateLimitError(self._error_message(response))
+                            if response.is_error:
+                                raise ProviderError(self._error_message(response))
+                            async for line in response.aiter_lines():
+                                if not line.startswith("data:"):
+                                    continue
+                                raw_data = line[5:].strip()
+                                if not raw_data:
+                                    continue
+                                if raw_data == "[DONE]":
+                                    return
+                                try:
+                                    data = json.loads(raw_data)
+                                except json.JSONDecodeError as exc:
+                                    raise ProviderError("Provider returned an invalid stream event") from exc
+                                if not isinstance(data, dict):
+                                    raise ProviderError("Provider returned an invalid stream event")
+                                event_type = data.get("type")
+                                if event_type == "error" or "error" in data:
+                                    raise ProviderError(self._error_message(response, data))
+                                if event_type == "content-delta":
+                                    delta = data.get("delta") or {}
+                                    text = ((delta.get("message") or {}).get("content") or {}).get("text", "")
+                                    emitted = True
+                                    yield {"id": data.get("id", ""), "object": "chat.completion.chunk", "created": int(datetime.now(timezone.utc).timestamp()), "model": payload["model"], "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}
+                                elif event_type == "message-end":
+                                    delta = data.get("delta") or {}
+                                    tokens = ((delta.get("usage") or {}).get("tokens") or {})
+                                    chunk: dict[str, Any] = {
+                                        "id": data.get("id", ""),
+                                        "object": "chat.completion.chunk",
+                                        "created": int(datetime.now(timezone.utc).timestamp()),
+                                        "model": payload["model"],
+                                        "choices": [{"index": 0, "delta": {}, "finish_reason": delta.get("finish_reason")}],
+                                    }
+                                    if tokens:
+                                        in_t = int(tokens.get("input_tokens", 0) or 0)
+                                        out_t = int(tokens.get("output_tokens", 0) or 0)
+                                        chunk["usage"] = {"prompt_tokens": in_t, "completion_tokens": out_t, "total_tokens": in_t + out_t}
+                                    emitted = True
+                                    yield chunk
+                    if retry_delay is not None:
+                        await asyncio.sleep(retry_delay)
+                        continue
                     return
-                except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                    if emitted or attempt >= self.max_retries:
+                except httpx.HTTPError as exc:
+                    if emitted or attempt >= self.max_retries or not isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)):
                         raise ProviderError(f"{self.definition.name} connection was interrupted. Try again or choose another provider.") from exc
                     await asyncio.sleep(_retry_after(None, attempt))
         return events()
@@ -364,16 +454,32 @@ def make_provider(provider_id: str, config: Settings = settings, *, transport: h
             raise KeyError(provider_id)
         definition = ProviderDefinition(provider_id, connection["name"], "connector", connection["base_url"], None,
                                         "openai_compatible", "check_gateway_plan", "", "")
-        return OpenAICompatibleProvider(definition, connection.get("api_key") or None, transport=transport)
+        raw_key = (connection.get("api_key") or "").strip() or None
+        return OpenAICompatibleProvider(
+            definition,
+            raw_key,
+            timeout=config.OPENAI_TIMEOUT,
+            max_retries=config.OPENAI_MAX_RETRIES,
+            transport=transport,
+        )
     credential = getattr(config, definition.env_key) if definition.env_key else None
     api_key = credential.get_secret_value().strip() or None if credential else None
     account_id = getattr(config, definition.account_id_env) if definition.account_id_env else None
     from app.services.connector_service import load_connectors
     saved = load_connectors()["providers"].get(provider_id, {})
-    api_key = saved.get("api_key") or api_key
-    account_id = saved.get("account_id") or account_id
+    saved_key = (saved.get("api_key") or "").strip()
+    saved_account = (saved.get("account_id") or "").strip()
+    api_key = saved_key or api_key
+    account_id = saved_account or account_id
     provider_type = CohereProvider if definition.api_style == "native" else OpenAICompatibleProvider
     if provider_id == "openai" or provider_id in config.PROVIDER_URLS:
         from dataclasses import replace
         definition = replace(definition, base_url=config.PROVIDER_URLS.get(provider_id, config.OPENAI_BASE_URL))
-    return provider_type(definition, api_key, account_id=account_id, transport=transport)
+    return provider_type(
+        definition,
+        api_key,
+        account_id=account_id,
+        timeout=config.OPENAI_TIMEOUT,
+        max_retries=config.OPENAI_MAX_RETRIES,
+        transport=transport,
+    )

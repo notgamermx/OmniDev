@@ -14,7 +14,8 @@ from typing import Any, Dict, List, Optional
 
 from app.core.config import settings
 from app.core.security import resolve_within_root
-from app.services.verification_guard import protected
+from app.services.process_service import _sanitized_env
+from app.services.verification_guard import in_baseline, is_protected_config, protected
 from app.services.llm_providers import make_provider
 
 logger = logging.getLogger(__name__)
@@ -399,21 +400,31 @@ def get_builtin_tool_registry() -> BuiltInToolRegistry:
 class ReadFileHandler(ToolHandler):
     """Handler for reading files."""
 
+    MAX_READ_BYTES = 2_000_000
+
     async def execute(self, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         path_str = args.get("path", ".")
-        project_root = context.get("project_root", Path.cwd())
+        project_root = context.get("project_root", settings.PROJECT_ROOT)
 
         try:
             full_path = resolve_within_root(project_root, path_str)
-            content = full_path.read_text()
+            if not full_path.is_file():
+                raise FileNotFoundError(f"Not a regular file: {path_str}")
+            size = full_path.stat().st_size
+            if size > self.MAX_READ_BYTES:
+                raise ValueError(f"File exceeds {self.MAX_READ_BYTES} byte read limit ({size} bytes)")
+            content = full_path.read_text(encoding="utf-8")
             return {
                 "content": content,
                 "size": len(content),
                 "path": str(full_path)
             }
+        except UnicodeDecodeError as e:
+            logger.error(f"Binary or non-UTF-8 file {path_str}: {e}")
+            raise RuntimeError(f"Failed to read file: File is not valid UTF-8 text") from e
         except Exception as e:
             logger.error(f"Failed to read file {path_str}: {e}")
-            raise RuntimeError(f"Failed to read file: {e}")
+            raise RuntimeError(f"Failed to read file: {e}") from e
 
 
 class WriteFileHandler(ToolHandler):
@@ -422,16 +433,23 @@ class WriteFileHandler(ToolHandler):
     async def execute(self, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         path_str = args.get("path", "")
         content = args.get("content", "")
-        project_root = context.get("project_root", Path.cwd())
+        project_root = context.get("project_root", settings.PROJECT_ROOT)
 
         try:
+            if any(ch in path_str for ch in ("\x00", "\r", "\n")):
+                raise ValueError("Path contains prohibited control characters")
             full_path = resolve_within_root(project_root, path_str)
             relative = str(full_path.relative_to(Path(project_root).resolve()))
             baseline = context.get("verification_inputs")
             requested = Path(path_str)
-            if (baseline is not None and relative in baseline) or (
-                baseline is None and full_path.exists()
-                and (protected(Path(relative)) or protected(requested))
+            if (
+                is_protected_config(Path(relative))
+                or is_protected_config(requested)
+                or (baseline is not None and in_baseline(relative, baseline))
+                or (
+                    baseline is None and full_path.exists()
+                    and (protected(Path(relative)) or protected(requested))
+                )
             ):
                 raise PermissionError("Original verification inputs are read-only")
             full_path.parent.mkdir(parents=True, exist_ok=True)
@@ -453,7 +471,7 @@ class WriteFileHandler(ToolHandler):
             }
         except Exception as e:
             logger.error(f"Failed to write file {path_str}: {e}")
-            raise RuntimeError(f"Failed to write file: {e}")
+            raise RuntimeError(f"Failed to write file: {e}") from e
 
 
 class ListFilesHandler(ToolHandler):
@@ -461,16 +479,22 @@ class ListFilesHandler(ToolHandler):
 
     async def execute(self, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         path_str = args.get("path", ".")
-        project_root = context.get("project_root", Path.cwd())
+        project_root = context.get("project_root", settings.PROJECT_ROOT)
 
         try:
             full_path = resolve_within_root(project_root, path_str)
             items = []
             for item in full_path.iterdir():
+                try:
+                    is_dir = item.is_dir()
+                    is_file = item.is_file()
+                    size = item.stat().st_size if is_file else 0
+                except OSError:
+                    continue
                 items.append({
                     "name": item.name,
-                    "is_dir": item.is_dir(),
-                    "size": item.stat().st_size if item.is_file() else 0
+                    "is_dir": is_dir,
+                    "size": size
                 })
             return {
                 "files": items,
@@ -479,7 +503,7 @@ class ListFilesHandler(ToolHandler):
             }
         except Exception as e:
             logger.error(f"Failed to list files {path_str}: {e}")
-            raise RuntimeError(f"Failed to list files: {e}")
+            raise RuntimeError(f"Failed to list files: {e}") from e
 
 
 class ShellHandler(ToolHandler):
@@ -489,15 +513,20 @@ class ShellHandler(ToolHandler):
         command = args.get("command", "")
         timeout = args.get("timeout", 30)
 
-        # Security: Check for dangerous patterns
-        dangerous_patterns = ["rm -rf", "mkfs", "dd if=", "chmod 777", "chown -R"]
-        for pattern in dangerous_patterns:
-            if pattern in command:
-                raise RuntimeError(f"Potentially dangerous command blocked: {pattern}")
-
         from app.services.process_service import run_command
-        result = await run_command(command, context.get("project_root", Path.cwd()), min(120, max(1, timeout)))
-        return {**result, "stdout": result["output"], "stderr": "", "command": command}
+        result = await run_command(
+            command,
+            context.get("project_root", settings.PROJECT_ROOT),
+            min(120, max(1, timeout)),
+            baseline=context.get("verification_inputs"),
+        )
+        return {
+            "stdout": result["output"],
+            "stderr": "",
+            "exit_code": result["exit_code"],
+            "timed_out": result["timed_out"],
+            "command": command,
+        }
 
 
 class WebSearchHandler(ToolHandler):
@@ -505,10 +534,11 @@ class WebSearchHandler(ToolHandler):
 
     async def execute(self, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         query = args.get("query", "")
-        max_results = args.get("max_results", 5)
+        max_results = max(1, min(20, int(args.get("max_results", 5))))
         provider_id = context.get("provider", "ollama")
         model = context.get("model", "llama3.1:8b")
 
+        provider = None
         try:
             provider = make_provider(provider_id)
             search_prompt = f"""
@@ -529,14 +559,13 @@ Format as JSON array of objects with "title", "url", "info" fields.
                 max_tokens=1000
             )
 
-            content = response.get("choices", [{}])[0].get("message", {}).get("content", "")
+            content = (response.get("choices") or [{}])[0].get("message", {}).get("content", "")
 
             try:
-                results = json.loads(content)
-            except json.JSONDecodeError:
+                parsed = json.loads(content)
+                results = parsed if isinstance(parsed, list) else [{"title": "Search Results", "url": "", "info": content}]
+            except (json.JSONDecodeError, TypeError):
                 results = [{"title": "Search Results", "url": "", "info": content}]
-
-            await provider.close()
 
             return {
                 "query": query,
@@ -545,7 +574,10 @@ Format as JSON array of objects with "title", "url", "info" fields.
             }
         except Exception as e:
             logger.error(f"Web search failed: {e}")
-            raise RuntimeError(f"Web search failed: {e}")
+            raise RuntimeError(f"Web search failed: {e}") from e
+        finally:
+            if provider is not None:
+                await provider.close()
 
 
 class ThinkHandler(ToolHandler):
@@ -569,22 +601,39 @@ Summary: Continue reasoning with this analysis in mind.
         }
 
 
+async def _run_git(project_root: Path, *git_args: str, timeout: float = 15.0) -> tuple[int, bytes, bytes]:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "--no-optional-locks",
+        "-C",
+        str(project_root),
+        *git_args,
+        env=_sanitized_env(),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError("Git command timed out") from exc
+    return proc.returncode or 0, stdout, stderr
+
+
 class GitStatusHandler(ToolHandler):
     """Handler for git status command."""
 
     async def execute(self, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         path = args.get("path", ".")
-        project_root = resolve_within_root(Path(context.get("project_root", Path.cwd())), path)
+        project_root = resolve_within_root(Path(context.get("project_root", settings.PROJECT_ROOT)), path)
 
         try:
             # First check if we're in a git repo
-            result = await asyncio.create_subprocess_exec(
-                "git", "-C", str(project_root), "rev-parse", "--git-dir",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            await result.communicate()
-            if result.returncode != 0:
+            rc, _, _ = await _run_git(project_root, "rev-parse", "--git-dir")
+            if rc != 0:
                 return {
                     "clean": True,
                     "modified": [],
@@ -596,21 +645,11 @@ class GitStatusHandler(ToolHandler):
                 }
 
             # Get current branch
-            branch_result = await asyncio.create_subprocess_exec(
-                "git", "-C", str(project_root), "branch", "--show-current",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            branch_stdout, _ = await branch_result.communicate()
+            _, branch_stdout, _ = await _run_git(project_root, "branch", "--show-current")
             current_branch = branch_stdout.decode("utf-8", errors="replace").strip() or None
 
             # Get all local branches
-            branches_result = await asyncio.create_subprocess_exec(
-                "git", "-C", str(project_root), "branch", "--list",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            branches_stdout, _ = await branches_result.communicate()
+            _, branches_stdout, _ = await _run_git(project_root, "branch", "--list")
             branches = [
                 b.strip().lstrip("* ").strip()
                 for b in branches_stdout.decode("utf-8", errors="replace").split("\n")
@@ -618,12 +657,7 @@ class GitStatusHandler(ToolHandler):
             ]
 
             # Get status
-            status_result = await asyncio.create_subprocess_exec(
-                "git", "-C", str(project_root), "status", "--porcelain",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            status_stdout, _ = await status_result.communicate()
+            _, status_stdout, _ = await _run_git(project_root, "status", "--porcelain")
             status_text = status_stdout.decode("utf-8", errors="replace")
 
             modified = []
@@ -633,8 +667,6 @@ class GitStatusHandler(ToolHandler):
             for line in status_text.split("\n"):
                 if not line.strip():
                     continue
-                # Git status format: XY filename
-                # X = status in index (staged), Y = status in working tree (modified)
                 if len(line) >= 2:
                     status_x = line[0]
                     status_y = line[1] if len(line) > 1 else " "
@@ -643,8 +675,7 @@ class GitStatusHandler(ToolHandler):
                     if status_x != " " and status_x != "?":
                         staged.append(filename)
                     if status_y != " " and status_y != "?":
-                        if filename not in staged:
-                            modified.append(filename)
+                        modified.append(filename)
                     if status_x == "?" or status_y == "?":
                         untracked.append(filename)
 
@@ -659,7 +690,7 @@ class GitStatusHandler(ToolHandler):
             }
         except Exception as e:
             logger.error(f"Git status failed: {e}")
-            raise RuntimeError(f"Git status failed: {e}")
+            raise RuntimeError(f"Git status failed: {e}") from e
 
 
 class GitCommitHandler(ToolHandler):
@@ -669,29 +700,19 @@ class GitCommitHandler(ToolHandler):
         message = args.get("message", "")
         all_changes = args.get("all", True)
         path = args.get("path", ".")
-        project_root = resolve_within_root(Path(context.get("project_root", Path.cwd())), path)
+        project_root = resolve_within_root(Path(context.get("project_root", settings.PROJECT_ROOT)), path)
 
         try:
             # Stage all changes if requested
             if all_changes:
-                stage_result = await asyncio.create_subprocess_exec(
-                    "git", "-C", str(project_root), "add", "-A",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE
-                )
-                _, stage_stderr = await stage_result.communicate()
-                if stage_result.returncode != 0:
+                stage_rc, _, stage_stderr = await _run_git(project_root, "add", "-A")
+                if stage_rc != 0:
                     raise RuntimeError(f"Git staging failed: {stage_stderr.decode('utf-8', errors='replace')}")
 
             # Commit
-            commit_result = await asyncio.create_subprocess_exec(
-                "git", "-C", str(project_root), "commit", "-m", message,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await commit_result.communicate()
+            commit_rc, stdout, stderr = await _run_git(project_root, "commit", "-m", message)
 
-            if commit_result.returncode != 0:
+            if commit_rc != 0:
                 # No changes to commit
                 error_text = (stdout + stderr).decode("utf-8", errors="replace")
                 if "nothing to commit" in error_text:
@@ -703,12 +724,7 @@ class GitCommitHandler(ToolHandler):
                 raise RuntimeError(f"Git commit failed: {error_text}")
 
             # Get commit hash
-            hash_result = await asyncio.create_subprocess_exec(
-                "git", "-C", str(project_root), "rev-parse", "HEAD",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            hash_stdout, _ = await hash_result.communicate()
+            _, hash_stdout, _ = await _run_git(project_root, "rev-parse", "HEAD")
             commit_hash = hash_stdout.decode("utf-8", errors="replace").strip()[:12]
 
             return {
@@ -720,7 +736,7 @@ class GitCommitHandler(ToolHandler):
             raise
         except Exception as e:
             logger.error(f"Git commit failed: {e}")
-            raise RuntimeError(f"Git commit failed: {e}")
+            raise RuntimeError(f"Git commit failed: {e}") from e
 
 
 class GitDiffHandler(ToolHandler):
@@ -729,19 +745,14 @@ class GitDiffHandler(ToolHandler):
     async def execute(self, args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         staged = args.get("staged", False)
         path = args.get("path", ".")
-        project_root = resolve_within_root(Path(context.get("project_root", Path.cwd())), path)
+        project_root = resolve_within_root(Path(context.get("project_root", settings.PROJECT_ROOT)), path)
 
         try:
-            diff_args = ["git", "-C", str(project_root), "diff"]
+            diff_args = ["diff"]
             if staged:
                 diff_args.append("--cached")
 
-            result = await asyncio.create_subprocess_exec(
-                *diff_args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await result.communicate()
+            _, stdout, _ = await _run_git(project_root, *diff_args)
 
             diff_text = stdout.decode("utf-8", errors="replace")
 
@@ -754,4 +765,4 @@ class GitDiffHandler(ToolHandler):
             }
         except Exception as e:
             logger.error(f"Git diff failed: {e}")
-            raise RuntimeError(f"Git diff failed: {e}")
+            raise RuntimeError(f"Git diff failed: {e}") from e

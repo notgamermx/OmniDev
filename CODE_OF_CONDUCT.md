@@ -1,5 +1,3 @@
-<!-- coderabbit-ai-generated:v1 -->
-
 # Code of Conduct
 
 Be respectful and constructive. Discuss technical decisions without personal attacks. Harassment, discrimination, threats, and publishing another person's private information are unacceptable.
