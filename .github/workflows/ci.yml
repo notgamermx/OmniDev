@@ -41,6 +41,9 @@ jobs:
         with:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml -p cookie --precise 0.18.3
+      - run: cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml -p serde_json --precise 1.0.157
+      - run: cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml -p url --precise 2.5.9
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - run: npm ci --prefix apps/desktop && npm ci --prefix apps/desktop/renderer
       - run: npm --prefix apps/desktop run build
@@ -59,6 +62,9 @@ jobs:
         with:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml -p cookie --precise 0.18.3
+      - run: cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml -p serde_json --precise 1.0.157
+      - run: cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml -p url --precise 2.5.9
       - name: Install WiX Toolset for Tauri
         shell: pwsh
         run: |
