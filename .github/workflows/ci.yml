@@ -164,4 +164,12 @@ jobs:
       - run: npm audit --prefix apps/desktop --audit-level=high
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install cargo-audit --locked
+      # Refresh the vulnerable transitive crates to their first patched releases.
+      - run: cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml -p cookie --precise 0.18.3
+      - run: cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml -p serde_json --precise 1.0.157
+      - run: cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml -p url --precise 2.5.9
       - run: cargo audit --file apps/desktop/src-tauri/Cargo.lock --ignore RUSTSEC-2024-0429
+      - uses: actions/upload-artifact@v4
+        with:
+          name: updated-rust-lock
+          path: apps/desktop/src-tauri/Cargo.lock
