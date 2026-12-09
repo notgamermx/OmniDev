@@ -13,6 +13,19 @@ from app.services.llm_providers import (
 )
 
 _cooldowns: dict[tuple[str, str], float] = {}
+
+
+def _prune_cooldowns(now: float) -> None:
+    expired = [key for key, until in _cooldowns.items() if until <= now]
+    for key in expired:
+        _cooldowns.pop(key, None)
+
+
+def clear_provider_cooldowns(provider_id: str) -> None:
+    """Clear active cooldowns when a provider's credentials or endpoint change."""
+    matching = [key for key in _cooldowns if key[0] == provider_id]
+    for key in matching:
+        _cooldowns.pop(key, None)
 _NON_CHAT_MODEL_HINTS = (
     "embedding", "embed-", "rerank", "text-to-speech", "tts",
     "speech", "transcription", "whisper", "stable-diffusion",
@@ -36,8 +49,8 @@ def configured(provider_id, config):
     if not definition:
         return bool(saved)
     secret = getattr(config, definition.env_key, None) if definition.env_key else None
-    key = saved.get("api_key") or (secret.get_secret_value().strip() if secret else "")
-    account = saved.get("account_id") or (
+    key = (saved.get("api_key") or "").strip() or (secret.get_secret_value().strip() if secret else "")
+    account = (saved.get("account_id") or "").strip() or (
         getattr(config, definition.account_id_env, None)
         if definition.account_id_env
         else None
@@ -69,24 +82,30 @@ async def discover_models(provider_id, *, transport=None):
         return [{"id": "auto", "name": "Automatic · your saved fallback order", "free": None, "capabilities": ["chat"]}]
     provider = make_provider(provider_id, transport=transport)
     try:
-        url = (
-            "https://api.cohere.com/v1/models?endpoint=chat"
-            if provider_id == "cohere"
-            else "models"
-        )
+        if provider_id == "cohere":
+            base = str(provider._client.base_url).rstrip("/")
+            url = (base[:-3] + "/v1/models?endpoint=chat") if base.endswith("/v2") else "models?endpoint=chat"
+        else:
+            url = "models"
         response = await provider._client.get(url, timeout=15)
         response.raise_for_status()
         data = response.json()
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            items = data.get("data") or data.get("models") or []
+        else:
+            items = []
         models = []
-        for item in data.get("data", data.get("models", [])):
+        for item in items:
             if not isinstance(item, dict):
                 continue
             name = item.get("id", item.get("name"))
             if not isinstance(name, str):
                 continue
-            pricing = item.get("pricing", {})
+            pricing = item.get("pricing") or {}
             free = None
-            if "prompt" in pricing and "completion" in pricing:
+            if isinstance(pricing, dict) and "prompt" in pricing and "completion" in pricing:
                 try:
                     free = Decimal(str(pricing["prompt"])) == 0 and Decimal(str(pricing["completion"])) == 0
                 except InvalidOperation:
@@ -124,9 +143,11 @@ class ModelPool:
             raise ProviderError(
                 "The built-in router uses model 'auto'. Choose a provider to select a specific model."
             )
+        now = time.monotonic()
+        _prune_cooldowns(now)
         available = [
             route for route in self.routes
-            if _cooldowns.get((route["provider"], route["model"]), 0) <= time.monotonic()
+            if _cooldowns.get((route["provider"], route["model"]), 0) <= now
         ]
         if not available:
             raise ProviderRateLimitError(
@@ -166,11 +187,11 @@ class ModelPool:
                     emitted = True
                     yield {**chunk, "routed_provider": route["provider"]}
                 return
-            except ProviderError as exc:
+            except (ProviderError, ValueError, TypeError) as exc:
                 _cooldowns[(route["provider"], route["model"])] = time.monotonic() + (30 if isinstance(exc, ProviderRateLimitError) else 5)
                 if emitted:
                     raise
-                last = exc
+                last = exc if isinstance(exc, ProviderError) else ProviderError("Provider returned an invalid stream response")
             finally:
                 if provider:
                     await provider.close()

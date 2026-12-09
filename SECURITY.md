@@ -1,5 +1,3 @@
-<!-- coderabbit-ai-generated:v1 -->
-
 # Security
 
 OmniDev is a development tool for trusted users of a local workspace. Engine tokens authorize workspace-wide access. Do not expose an unauthenticated engine to a network.

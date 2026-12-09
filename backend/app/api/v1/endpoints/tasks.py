@@ -156,34 +156,33 @@ async def execute_task_stream(
     project_root: str = Body(".", embed=True, description="Project root directory"),
 ):
     """Execute a task with streaming updates."""
+    from app.api.v1.endpoints.workbench import project_path
+
+    # Validate path and task state eagerly so errors return proper HTTP status codes
+    # instead of HTTP 200 over an SSE stream.
+    resolved_root = str(project_path(project_root))
     service = get_task_service()
 
-    try:
-        task = await service.get_task(task_id)
-        if not task:
-            return Response(
-                content=json.dumps({"error": "Task not found"}),
-                media_type="application/json",
-                status_code=404,
-            )
-
-        generator = stream_task_execution(task_id, project_root)
-
-        async def event_stream():
-            async for event in generator:
-                yield f"data: {json.dumps(event)}\n\n"
-
-        return StreamingResponse(
-            event_stream(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    task = await service.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.status not in {"pending", "queued"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Task {task_id} cannot start from status '{task.status}'",
         )
-    except Exception as e:
-        return Response(
-            content=json.dumps({"error": str(e)}),
-            media_type="application/json",
-            status_code=500,
-        )
+
+    generator = stream_task_execution(task_id, resolved_root)
+
+    async def event_stream():
+        async for event in generator:
+            yield f"data: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/", response_model=dict, summary="List tasks")
@@ -279,8 +278,14 @@ async def cancel_task(task_id: int = Path(..., description="Task ID")):
 
 @router.delete("/", response_model=dict, summary="Delete a task")
 async def delete_task(task_id: int = Body(..., description="Task ID to delete")):
-    """Delete a task and all its steps."""
+    """Cancel any active worker, then delete a task and all its steps."""
     service = get_task_service()
+    await service.cancel_task(task_id)
+    worker = workers.pop(task_id, None)
+    if worker is not None and not worker.done():
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
     success = await service.delete_task(task_id)
 
     if not success:
@@ -318,7 +323,7 @@ async def run_task(task_id: int, project_root: str = Body(".", embed=True)):
             db.add(TaskStep(task_id=task_id, step_index=0, kind="state", content=json.dumps({"from": "pending", "to": "queued"}), created_at=datetime.now(timezone.utc).isoformat()))
         db.commit()
         return changed == 1
-    if not service._with_db(queue):
+    if not await service._run_db(queue):
         raise HTTPException(409, "Task has already started")
 
     async def run():
@@ -350,7 +355,7 @@ async def pause_task(task_id: int, paused: bool = Body(True, embed=True)):
             db.add(TaskStep(task_id=task_id, step_index=step_index, kind="state", content=json.dumps({"from": before, "to": target}), created_at=datetime.now(timezone.utc).isoformat()))
         db.commit()
         return changed
-    if not get_task_service()._with_db(transition):
+    if not await get_task_service()._run_db(transition):
         raise HTTPException(409, f"Task must be {before} to {target}")
     return {"task_id": task_id, "status": target}
 
@@ -369,7 +374,7 @@ async def get_task_diff(task_id: int = Path(..., description="Task ID")):
         raise HTTPException(404, "No workspace snapshot is available for this task")
     from app.services.workspace_history import compare_snapshot
     try:
-        return compare_snapshot(root, snapshot_id)
+        return await asyncio.to_thread(compare_snapshot, root, snapshot_id)
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:

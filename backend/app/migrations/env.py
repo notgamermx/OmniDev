@@ -10,8 +10,7 @@ ROOT_DIR = BACKEND_DIR.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
 from app.database.base import Base
-from app.models.settings import Setting
-from app.models.metadata import AppMetadata
+import app.models  # noqa: F401 - register all ORM models for autogenerate
 from app.core.config import settings
 
 # Interpret the config file for Python logging.
@@ -26,9 +25,6 @@ if settings.DATABASE_URL.startswith("sqlite:///"):
         sqlite_path = ROOT_DIR / sqlite_path
     # Keep SQLite file paths usable when the data directory is not yet present.
     sqlite_path.parent.mkdir(parents=True, exist_ok=True)
-
-# add model's MetaData for 'autogenerate support'
-import app.models.conversation
 
 target_metadata = Base.metadata
 

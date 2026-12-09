@@ -1,13 +1,14 @@
 """Memory service for session, project, and preference storage."""
 
-import logging
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Union
-from pathlib import Path
+import asyncio
 import json
+import logging
 import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
-from sqlalchemy import select, desc
+from sqlalchemy import desc, func, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.database.session import SessionLocal
@@ -18,7 +19,12 @@ from app.models.memory import (
     ContextRetrieval,
     ProjectUnderstanding,
 )
+
 logger = logging.getLogger(__name__)
+
+
+def _escape_like(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class MemoryService:
@@ -37,10 +43,6 @@ class MemoryService:
             self._session_id = str(uuid.uuid4())
         return self._session_id
 
-    # ==========================================
-    # SESSION MEMORY (transient, per-session)
-    # ==========================================
-
     def _with_db(self, operation):
         """Execute an operation with a database session."""
         db = SessionLocal()
@@ -49,6 +51,13 @@ class MemoryService:
         finally:
             db.close()
 
+    async def _run_db(self, operation):
+        return await asyncio.to_thread(self._with_db, operation)
+
+    # ==========================================
+    # SESSION MEMORY (transient, per-session)
+    # ==========================================
+
     async def set_session_memory(
         self,
         key: str,
@@ -56,41 +65,32 @@ class MemoryService:
         data: Optional[dict] = None,
         session_id: Optional[str] = None
     ) -> SessionMemory:
-        """Set a session-level memory value."""
+        """Set a session-level memory value atomically."""
         sid = session_id or self.get_session_id()
         now = datetime.now(timezone.utc).isoformat()
 
         def op(db: Session):
-            # Check if exists
-            existing = db.execute(
-                select(SessionMemory).where(
-                    SessionMemory.session_id == sid,
-                    SessionMemory.key == key
-                )
-            ).scalar_one_or_none()
-
-            if existing:
-                existing.value = value
-                existing.data = data
-                existing.updated_at = now
-                db.commit()
-                db.refresh(existing)
-                return existing
-
-            memory = SessionMemory(
+            stmt = sqlite_insert(SessionMemory).values(
                 session_id=sid,
                 key=key,
                 value=value,
                 data=data,
                 created_at=now,
-                updated_at=now
+                updated_at=now,
+            ).on_conflict_do_update(
+                index_elements=["session_id", "key"],
+                set_={"value": value, "data": data, "updated_at": now},
             )
-            db.add(memory)
+            db.execute(stmt)
             db.commit()
-            db.refresh(memory)
-            return memory
+            return db.execute(
+                select(SessionMemory).where(
+                    SessionMemory.session_id == sid,
+                    SessionMemory.key == key,
+                )
+            ).scalar_one()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def get_session_memory(
         self,
@@ -108,7 +108,7 @@ class MemoryService:
                 )
             ).scalar_one_or_none()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def list_session_memories(
         self,
@@ -119,10 +119,12 @@ class MemoryService:
 
         def op(db: Session):
             return db.execute(
-                select(SessionMemory).where(SessionMemory.session_id == sid)
+                select(SessionMemory)
+                .where(SessionMemory.session_id == sid)
+                .order_by(desc(SessionMemory.updated_at))
             ).scalars().all()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def delete_session_memory(
         self,
@@ -147,7 +149,7 @@ class MemoryService:
             db.commit()
             return True
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     # ==========================================
     # PROJECT MEMORY
@@ -161,41 +163,38 @@ class MemoryService:
         data: Optional[dict] = None,
         importance: int = 0
     ) -> ProjectMemory:
-        """Set a project-level memory value."""
+        """Set a project-level memory value atomically."""
         now = datetime.now(timezone.utc).isoformat()
+        clamped_importance = max(0, min(100, int(importance)))
 
         def op(db: Session):
-            existing = db.execute(
-                select(ProjectMemory).where(
-                    ProjectMemory.project_id == project_id,
-                    ProjectMemory.key == key
-                )
-            ).scalar_one_or_none()
-
-            if existing:
-                existing.value = value
-                existing.data = data
-                existing.importance = importance
-                existing.updated_at = now
-                db.commit()
-                db.refresh(existing)
-                return existing
-
-            memory = ProjectMemory(
+            stmt = sqlite_insert(ProjectMemory).values(
                 project_id=project_id,
                 key=key,
                 value=value,
                 data=data,
-                importance=importance,
+                importance=clamped_importance,
                 created_at=now,
-                updated_at=now
+                updated_at=now,
+            ).on_conflict_do_update(
+                index_elements=["project_id", "key"],
+                set_={
+                    "value": value,
+                    "data": data,
+                    "importance": clamped_importance,
+                    "updated_at": now,
+                },
             )
-            db.add(memory)
+            db.execute(stmt)
             db.commit()
-            db.refresh(memory)
-            return memory
+            return db.execute(
+                select(ProjectMemory).where(
+                    ProjectMemory.project_id == project_id,
+                    ProjectMemory.key == key,
+                )
+            ).scalar_one()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def get_project_memory(
         self,
@@ -211,7 +210,7 @@ class MemoryService:
                 )
             ).scalar_one_or_none()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def get_project_memories_by_prefix(
         self,
@@ -219,27 +218,46 @@ class MemoryService:
         prefix: str
     ) -> List[ProjectMemory]:
         """Get all project memories with keys starting with prefix."""
+        escaped = _escape_like(prefix)
+
         def op(db: Session):
             return db.execute(
                 select(ProjectMemory).where(
                     ProjectMemory.project_id == project_id,
-                    ProjectMemory.key.like(f"{prefix}%")
-                ).order_by(desc(ProjectMemory.importance))
+                    ProjectMemory.key.like(f"{escaped}%", escape="\\")
+                ).order_by(desc(ProjectMemory.importance), desc(ProjectMemory.updated_at))
             ).scalars().all()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def list_project_memories(
         self,
-        project_id: int
+        project_id: int,
+        limit: Optional[int] = None,
     ) -> List[ProjectMemory]:
-        """List all project memories."""
+        """List project memories ordered by importance and recency."""
         def op(db: Session):
-            return db.execute(
-                select(ProjectMemory).where(ProjectMemory.project_id == project_id)
-            ).scalars().all()
+            query = (
+                select(ProjectMemory)
+                .where(ProjectMemory.project_id == project_id)
+                .order_by(desc(ProjectMemory.importance), desc(ProjectMemory.updated_at))
+            )
+            if limit is not None:
+                query = query.limit(limit)
+            return db.execute(query).scalars().all()
 
-        return self._with_db(op)
+        return await self._run_db(op)
+
+    async def count_project_memories_by_project(self) -> Dict[int, int]:
+        """Count memories per project in a single aggregated query."""
+        def op(db: Session):
+            rows = db.execute(
+                select(ProjectMemory.project_id, func.count(ProjectMemory.id))
+                .group_by(ProjectMemory.project_id)
+            ).all()
+            return {int(pid): int(count) for pid, count in rows}
+
+        return await self._run_db(op)
 
     async def delete_project_memory(
         self,
@@ -262,7 +280,7 @@ class MemoryService:
             db.commit()
             return True
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     # ==========================================
     # LONG-TERM PREFERENCES
@@ -277,28 +295,11 @@ class MemoryService:
         data: Optional[dict] = None,
         scope: str = "global"
     ) -> LongTermPreference:
-        """Set a long-term preference."""
+        """Set a long-term preference atomically."""
         now = datetime.now(timezone.utc).isoformat()
 
         def op(db: Session):
-            existing = db.execute(
-                select(LongTermPreference).where(
-                    LongTermPreference.user_id == user_id,
-                    LongTermPreference.category == category,
-                    LongTermPreference.key == key
-                )
-            ).scalar_one_or_none()
-
-            if existing:
-                existing.value = value
-                existing.data = data
-                existing.scope = scope
-                existing.updated_at = now
-                db.commit()
-                db.refresh(existing)
-                return existing
-
-            pref = LongTermPreference(
+            stmt = sqlite_insert(LongTermPreference).values(
                 user_id=user_id,
                 category=category,
                 key=key,
@@ -306,14 +307,27 @@ class MemoryService:
                 data=data,
                 scope=scope,
                 created_at=now,
-                updated_at=now
+                updated_at=now,
+            ).on_conflict_do_update(
+                index_elements=["user_id", "category", "key"],
+                set_={
+                    "value": value,
+                    "data": data,
+                    "scope": scope,
+                    "updated_at": now,
+                },
             )
-            db.add(pref)
+            db.execute(stmt)
             db.commit()
-            db.refresh(pref)
-            return pref
+            return db.execute(
+                select(LongTermPreference).where(
+                    LongTermPreference.user_id == user_id,
+                    LongTermPreference.category == category,
+                    LongTermPreference.key == key,
+                )
+            ).scalar_one()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def get_preference(
         self,
@@ -331,7 +345,7 @@ class MemoryService:
                 )
             ).scalar_one_or_none()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def list_preferences(
         self,
@@ -348,7 +362,7 @@ class MemoryService:
                 query = query.where(LongTermPreference.scope == scope)
             return db.execute(query.order_by(LongTermPreference.category, LongTermPreference.key)).scalars().all()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def delete_preference(
         self,
@@ -373,7 +387,7 @@ class MemoryService:
             db.commit()
             return True
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     # ==========================================
     # CONTEXT RETRIEVAL
@@ -403,7 +417,7 @@ class MemoryService:
             db.refresh(record)
             return record
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def get_recent_context_retrievals(
         self,
@@ -420,7 +434,7 @@ class MemoryService:
                 query = query.where(ContextRetrieval.used == True)
             return db.execute(query.order_by(desc(ContextRetrieval.created_at)).limit(limit)).scalars().all()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def mark_retrieval_as_used(self, retrieval_id: int) -> bool:
         """Mark a retrieval as having been used."""
@@ -432,7 +446,7 @@ class MemoryService:
             db.commit()
             return True
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     # ==========================================
     # PROJECT UNDERSTANDING
@@ -444,34 +458,31 @@ class MemoryService:
         understanding: dict,
         update_reason: Optional[str] = None
     ) -> ProjectUnderstanding:
-        """Set the structured understanding of a project."""
+        """Set the structured understanding of a project atomically."""
         now = datetime.now(timezone.utc).isoformat()
+        trimmed_reason = update_reason[:256] if update_reason else None
 
         def op(db: Session):
-            existing = db.execute(
-                select(ProjectUnderstanding).where(ProjectUnderstanding.project_id == project_id)
-            ).scalar_one_or_none()
-
-            if existing:
-                existing.understanding = understanding
-                existing.last_updated = now
-                existing.update_reason = update_reason
-                db.commit()
-                db.refresh(existing)
-                return existing
-
-            pu = ProjectUnderstanding(
+            stmt = sqlite_insert(ProjectUnderstanding).values(
                 project_id=project_id,
                 understanding=understanding,
                 last_updated=now,
-                update_reason=update_reason
+                update_reason=trimmed_reason,
+            ).on_conflict_do_update(
+                index_elements=["project_id"],
+                set_={
+                    "understanding": understanding,
+                    "last_updated": now,
+                    "update_reason": trimmed_reason,
+                },
             )
-            db.add(pu)
+            db.execute(stmt)
             db.commit()
-            db.refresh(pu)
-            return pu
+            return db.execute(
+                select(ProjectUnderstanding).where(ProjectUnderstanding.project_id == project_id)
+            ).scalar_one()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def get_project_understanding(
         self,
@@ -483,7 +494,7 @@ class MemoryService:
                 select(ProjectUnderstanding).where(ProjectUnderstanding.project_id == project_id)
             ).scalar_one_or_none()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def update_project_understanding(
         self,
@@ -500,23 +511,21 @@ class MemoryService:
             if not pu:
                 return None
 
-            # Merge updates into existing understanding
-            # Create a new dict to ensure SQLAlchemy detects the change
             current = pu.understanding if isinstance(pu.understanding, dict) else {}
             pu.understanding = {**current, **updates}
 
             pu.last_updated = datetime.now(timezone.utc).isoformat()
-            # Append to update reason
             if pu.update_reason:
-                pu.update_reason = f"{pu.update_reason}; {update_reason}"
+                combined = f"{pu.update_reason}; {update_reason}"
+                pu.update_reason = combined[-256:]
             else:
-                pu.update_reason = update_reason
+                pu.update_reason = update_reason[:256]
 
             db.commit()
             db.refresh(pu)
             return pu
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     # ==========================================
     # UTILITY: AI-driven memory operations
@@ -528,13 +537,10 @@ class MemoryService:
         query: str,
         max_items: int = 10
     ) -> Dict[str, Any]:
-        """
-        AI-powered context recall for a project.
-        Uses similarity matching and importance ranking.
-        """
+        """AI-powered context recall for a project."""
+        clamped_max = max(1, min(100, int(max_items)))
         memories = await self.list_project_memories(project_id)
 
-        # Simple keyword-based matching
         query_lower = query.lower()
         scored = []
 
@@ -556,9 +562,8 @@ class MemoryService:
             if score > 0:
                 scored.append((score, mem))
 
-        # Sort by score and return top items
         scored.sort(key=lambda x: x[0], reverse=True)
-        top_memories = [mem for _, mem in scored[:max_items]]
+        top_memories = [mem for _, mem in scored[:clamped_max]]
 
         return {
             "project_id": project_id,

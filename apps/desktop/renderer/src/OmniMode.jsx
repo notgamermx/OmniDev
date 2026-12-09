@@ -1,22 +1,35 @@
 import React, { useState } from "react";
 import ModelPicker from "./ModelPicker";
+import ResponseContent from "./ResponseContent";
 import { request } from "./services/api";
 
-export default function OmniMode({ agents, providers, act, busy, onSetup }) {
-  const [prompt, setPrompt] = useState("");
-  const [selected, setSelected] = useState([]);
-  const [reviewerProvider, setReviewerProvider] = useState("nvidia_nim");
-  const [reviewerModel, setReviewerModel] = useState("");
-  const [result, setResult] = useState(null);
+export const defaultOmniState = {
+  prompt: "",
+  selected: [],
+  reviewerProvider: "nvidia_nim",
+  reviewerModel: "",
+  result: null,
+};
+
+export default function OmniMode({ agents, providers, act, busy, onSetup, state, setState }) {
+  const [localState, setLocalState] = useState(defaultOmniState);
+  const current = state || localState;
+  const update = (patch) => {
+    const updater = (prev) => ({ ...prev, ...(typeof patch === "function" ? patch(prev) : patch) });
+    if (setState) setState(updater);
+    else setLocalState(updater);
+  };
+
+  const { prompt, selected, reviewerProvider, reviewerModel, result } = current;
 
   function toggleAgent(id) {
-    setSelected((current) =>
-      current.includes(id)
-        ? current.filter((value) => value !== id)
-        : current.length < 5
-          ? [...current, id]
-          : current,
-    );
+    update((prev) => ({
+      selected: prev.selected.includes(id)
+        ? prev.selected.filter((value) => value !== id)
+        : prev.selected.length < 5
+          ? [...prev.selected, id]
+          : prev.selected,
+    }));
   }
 
   function run() {
@@ -31,15 +44,20 @@ export default function OmniMode({ agents, providers, act, busy, onSetup }) {
         throw new Error("Choose a reviewer provider and model.");
       });
     }
-    setResult(null);
+    update({ result: null });
     return act(async () => {
-      const data = await request("/omnimode/run", "POST", {
-        prompt: prompt.trim(),
-        agent_ids: selected,
-        reviewer_provider: reviewerProvider,
-        reviewer_model: reviewerModel.trim(),
-      });
-      setResult(data);
+      const data = await request(
+        "/omnimode/run",
+        "POST",
+        {
+          prompt: prompt.trim(),
+          agent_ids: selected,
+          reviewer_provider: reviewerProvider,
+          reviewer_model: reviewerModel.trim(),
+        },
+        { timeoutMs: 360000 },
+      );
+      update({ result: data });
     });
   }
 
@@ -65,7 +83,7 @@ export default function OmniMode({ agents, providers, act, busy, onSetup }) {
           <div><h3>1. Define the task</h3><p>Give every specialist the same task so their approaches can be compared.</p></div>
           <span className="omnimode-count">{selected.length}/5 agents</span>
         </div>
-        <textarea aria-label="OmniMode task" className="omnimode-prompt" rows={5} value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Describe the problem, expected result, constraints, and what a good answer must include…" disabled={busy} />
+        <textarea aria-label="OmniMode task" className="omnimode-prompt" rows={5} value={prompt} onChange={(event) => update({ prompt: event.target.value })} placeholder="Describe the problem, expected result, constraints, and what a good answer must include…" disabled={busy} />
       </section>
 
       <section className="omnimode-panel">
@@ -73,7 +91,7 @@ export default function OmniMode({ agents, providers, act, busy, onSetup }) {
           <div><h3>2. Choose specialist agents</h3><p>Each selected agent uses its saved provider, model, focus, and instructions.</p></div>
           <div className="omnimode-agent-actions">
             <span className="omnimode-count">{enabledAgents.length} available</span>
-            {!!enabledAgents.length && <button type="button" disabled={busy} onClick={() => setSelected(selected.length === Math.min(5, enabledAgents.length) ? [] : enabledAgents.slice(0, 5).map((agent) => agent.id))}>{selected.length === Math.min(5, enabledAgents.length) ? "Clear selection" : "Select all (max 5)"}</button>}
+            {!!enabledAgents.length && <button type="button" disabled={busy} onClick={() => update({ selected: selected.length === Math.min(5, enabledAgents.length) ? [] : enabledAgents.slice(0, 5).map((agent) => agent.id) })}>{selected.length === Math.min(5, enabledAgents.length) ? "Clear selection" : "Select all (max 5)"}</button>}
           </div>
         </div>
         {!enabledAgents.length && <p className="empty">Create and enable agents in the Agents page first.</p>}
@@ -97,7 +115,7 @@ export default function OmniMode({ agents, providers, act, busy, onSetup }) {
         <div className="omnimode-panel-heading">
           <div><h3>3. Independent reviewer</h3><p>Choose your strongest configured model. For example, use NVIDIA NIM with Nemotron 3 Ultra 550B when your account has access to it.</p></div>
         </div>
-        <ModelPicker providers={reviewerProviders} provider={reviewerProvider} model={reviewerModel} onProvider={(value) => { setReviewerProvider(value); setReviewerModel(value === "builtin" ? "auto" : ""); }} onModel={setReviewerModel} onSetup={onSetup} busy={busy} />
+        <ModelPicker providers={reviewerProviders} provider={reviewerProvider} model={reviewerModel} onProvider={(value) => update({ reviewerProvider: value, reviewerModel: value === "builtin" ? "auto" : "" })} onModel={(value) => update({ reviewerModel: value })} onSetup={onSetup} busy={busy} />
         <p className="muted omnimode-note">The reviewer compares model outputs and flags reasoning gaps. This review is not a substitute for actually running tests, checking external sources, or inspecting project files.</p>
       </section>
 
@@ -117,14 +135,14 @@ export default function OmniMode({ agents, providers, act, busy, onSetup }) {
               <article className="omnimode-result-card" key={agent.agent_id}>
                 <div className="omnimode-result-card-heading"><strong>{agent.name}</strong><span className={"omnimode-status " + agent.status}>{agent.status}</span></div>
                 <small>{agent.provider} · {agent.model} · {(agent.elapsed_ms / 1000).toFixed(1)}s</small>
-                {agent.output ? <pre>{agent.output}</pre> : <p className="empty">{agent.error || "No output returned."}</p>}
+                {agent.output ? <ResponseContent text={agent.output} act={act} busy={busy} markdown /> : <p className="empty">{agent.error || "No output returned."}</p>}
               </article>
             ))}
           </div>
           <article className="omnimode-review-card">
             <div className="omnimode-result-card-heading"><div><span className="eyebrow">INDEPENDENT REVIEW</span><h3>Final synthesis</h3></div><span className={"omnimode-status " + (review?.status || "failed")}>{review?.status || "not run"}</span></div>
             <small>{review?.provider} · {review?.model} {review?.elapsed_ms != null ? "· " + (review.elapsed_ms / 1000).toFixed(1) + "s" : ""}</small>
-            {review?.output ? <pre>{review.output}</pre> : <p className="empty">{review?.error || "Reviewer did not return an answer."}</p>}
+            {review?.output ? <ResponseContent text={review.output} act={act} busy={busy} markdown /> : <p className="empty">{review?.error || "Reviewer did not return an answer."}</p>}
           </article>
           <p className="muted omnimode-note">Verification scope: model cross-review only · {totalTokens.toLocaleString()} reported tokens across successful calls. Provider token counts may be unavailable or estimates.</p>
         </section>

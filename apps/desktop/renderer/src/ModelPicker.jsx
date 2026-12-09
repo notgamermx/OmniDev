@@ -1,8 +1,14 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { request } from "./services/api";
+
 export default function ModelPicker({ providers, provider, model, onProvider, onModel, onSetup, busy, form = false }) {
   const [models, setModels] = useState([]), [notice, setNotice] = useState("");
   const [generation, setGeneration] = useState(0), [editing, setEditing] = useState(false);
+  const modelRef = useRef(model);
+  const editingRef = useRef(editing);
+  modelRef.current = model;
+  editingRef.current = editing;
+
   const ready = providers.filter(p => p.configured).sort((a,b) => Number(a.name === "ollama") - Number(b.name === "ollama"));
   const selected = ready.find(p => p.name === provider);
   useEffect(() => {
@@ -16,7 +22,15 @@ export default function ModelPicker({ providers, provider, model, onProvider, on
     if (!selected) { setNotice("Add a provider key in Models & keys to get started."); return; }
     setNotice("Loading models…");
     request(`/models/catalog/${encodeURIComponent(provider)}`)
-      .then(data => { if (active) { setModels(data.models); setNotice(data.models.length ? "" : "No models returned. Enter the provider’s model ID."); if (!model && !editing && data.models.length) onModel(data.models[0].id); } })
+      .then(data => {
+        if (!active) return;
+        const allModels = Array.isArray(data.models) ? data.models : [];
+        const chatModels = allModels.filter(m => !Array.isArray(m.capabilities) || m.capabilities.includes("chat"));
+        const usable = chatModels.length ? chatModels : allModels;
+        setModels(usable);
+        setNotice(usable.length ? "" : "No models returned. Enter the provider’s model ID.");
+        if (!modelRef.current && !editingRef.current && usable.length) onModel(usable[0].id);
+      })
       .catch(error => { if (active) setNotice(provider === "ollama" ? "Start Ollama locally, or add a cloud provider key in Models & keys." : error.message); });
     return () => { active = false; };
   }, [provider, !!selected, generation]);

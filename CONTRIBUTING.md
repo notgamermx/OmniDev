@@ -1,5 +1,3 @@
-<!-- coderabbit-ai-generated:v1 -->
-
 # Contributing
 
 Use Python 3.12, Node 24, and the platform-specific Tauri prerequisites. Run `python3.12 scripts/setup.py`, copy `.env.example` to `.env`, and keep keys and local data outside Git.

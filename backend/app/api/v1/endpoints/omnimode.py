@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import time
 from typing import Any
 
@@ -9,8 +10,9 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.services.agent_service import get_agent_service
-from app.services.llm_providers import has_provider, make_provider
+from app.services.llm_providers import ProviderError, has_provider, make_provider
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["OmniMode"])
 
 
@@ -112,7 +114,7 @@ async def _run_specialist(agent, prompt: str, request: OmniModeRunRequest) -> di
             "usage": usage,
             "elapsed_ms": round((time.monotonic() - started) * 1000),
         }
-    except Exception as exc:
+    except ProviderError as exc:
         return {
             "agent_id": agent.id,
             "name": agent.name,
@@ -121,6 +123,31 @@ async def _run_specialist(agent, prompt: str, request: OmniModeRunRequest) -> di
             "status": "failed",
             "output": "",
             "error": str(exc)[:400] or "Specialist request failed.",
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+        }
+    except asyncio.TimeoutError:
+        return {
+            "agent_id": agent.id,
+            "name": agent.name,
+            "provider": agent.provider,
+            "model": agent.model,
+            "status": "failed",
+            "output": "",
+            "error": "Specialist request timed out.",
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+        }
+    except Exception as exc:
+        logger.exception("OmniMode specialist %s failed unexpectedly", agent.id)
+        return {
+            "agent_id": agent.id,
+            "name": agent.name,
+            "provider": agent.provider,
+            "model": agent.model,
+            "status": "failed",
+            "output": "",
+            "error": str(exc)[:400] if isinstance(exc, RuntimeError) else "Specialist request failed unexpectedly.",
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             "elapsed_ms": round((time.monotonic() - started) * 1000),
         }
@@ -146,7 +173,8 @@ async def run_omnimode(request: OmniModeRunRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail=f"Agent '{agent.name}' is disabled.")
         agents.append(agent)
 
-    # gather schedules every specialist before waiting; no model is run sequentially.
+    # Track total wall-clock budget across both specialist and reviewer phases.
+    run_deadline = time.monotonic() + request.timeout_seconds
     specialist_results = await asyncio.gather(
         *(_run_specialist(agent, request.prompt, request) for agent in agents)
     )
@@ -194,6 +222,7 @@ async def run_omnimode(request: OmniModeRunRequest) -> dict[str, Any]:
         ],
     }
     review_started = time.monotonic()
+    remaining_timeout = max(10, int(run_deadline - review_started))
     try:
         review_output, review_usage = await _complete(
             request.reviewer_provider,
@@ -206,7 +235,7 @@ async def run_omnimode(request: OmniModeRunRequest) -> dict[str, Any]:
                 },
             ],
             max_tokens=request.reviewer_max_tokens,
-            timeout_seconds=request.timeout_seconds,
+            timeout_seconds=remaining_timeout,
         )
         review = {
             "status": "completed",
@@ -217,13 +246,36 @@ async def run_omnimode(request: OmniModeRunRequest) -> dict[str, Any]:
             "elapsed_ms": round((time.monotonic() - review_started) * 1000),
         }
         status = "completed" if len(successful) == len(specialist_results) else "partial"
-    except Exception as exc:
+    except ProviderError as exc:
         review = {
             "status": "failed",
             "provider": request.reviewer_provider,
             "model": request.reviewer_model,
             "output": "",
             "error": str(exc)[:400] or "Reviewer request failed.",
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "elapsed_ms": round((time.monotonic() - review_started) * 1000),
+        }
+        status = "review_failed"
+    except asyncio.TimeoutError:
+        review = {
+            "status": "failed",
+            "provider": request.reviewer_provider,
+            "model": request.reviewer_model,
+            "output": "",
+            "error": "Reviewer request timed out.",
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "elapsed_ms": round((time.monotonic() - review_started) * 1000),
+        }
+        status = "review_failed"
+    except Exception as exc:
+        logger.exception("OmniMode reviewer failed unexpectedly")
+        review = {
+            "status": "failed",
+            "provider": request.reviewer_provider,
+            "model": request.reviewer_model,
+            "output": "",
+            "error": str(exc)[:400] if isinstance(exc, RuntimeError) else "Reviewer request failed unexpectedly.",
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             "elapsed_ms": round((time.monotonic() - review_started) * 1000),
         }

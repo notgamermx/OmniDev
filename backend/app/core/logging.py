@@ -3,16 +3,21 @@ from pathlib import Path
 from logging.handlers import RotatingFileHandler
 
 from app.core.config import settings, ROOT_DIR
+from app.core.security import resolve_within_root
 
 
 def setup_logging():
-    log_path = ROOT_DIR / settings.LOG_FILE
+    try:
+        log_path = resolve_within_root(ROOT_DIR, settings.LOG_FILE)
+    except ValueError:
+        log_path = (ROOT_DIR / "logs" / "app.log").resolve()
     log_path.parent.mkdir(
         parents=True,
         exist_ok=True,
     )
+    level = getattr(logging, settings.LOG_LEVEL.upper())
     logging.basicConfig(
-        level=getattr(logging, settings.LOG_LEVEL.upper()),
+        level=level,
         format=(
             "%(asctime)s | "
             "%(levelname)s | "
@@ -25,3 +30,6 @@ def setup_logging():
         ],
         force=True,
     )
+    if level > logging.DEBUG:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)

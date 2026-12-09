@@ -1,11 +1,11 @@
 """Memory API endpoints for session, project, and preference storage."""
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Body, HTTPException
 
-from app.services.memory_service import MemoryService, get_memory_service
+from app.services.memory_service import get_memory_service
 
 logger = logging.getLogger(__name__)
 
@@ -14,20 +14,21 @@ router = APIRouter(tags=["Memory"])
 
 @router.post("/session", summary="Set session memory")
 async def set_session_memory(
-    key: str = Body(..., description="Memory key"),
-    value: Optional[str] = Body(None, description="Memory value"),
+    key: str = Body(..., min_length=1, max_length=256, description="Memory key"),
+    value: Optional[str] = Body(None, max_length=200_000, description="Memory value"),
     data: Optional[dict] = Body(None, description="Memory data (JSON)"),
-    session_id: Optional[str] = Body(None, description="Session ID (optional)")
+    session_id: Optional[str] = Body(None, max_length=256, description="Session ID (optional)")
 ):
     """Set a session-level memory value."""
     service = get_memory_service()
+    effective_session_id = session_id or "default"
 
     try:
         memory = await service.set_session_memory(
             key=key,
             value=value,
             data=data,
-            session_id=session_id
+            session_id=effective_session_id
         )
         return {
             "id": memory.id,
@@ -38,9 +39,9 @@ async def set_session_memory(
             "created_at": memory.created_at,
             "updated_at": memory.updated_at
         }
-    except Exception as e:
-        logger.error(f"Failed to set session memory: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Failed to set session memory")
+        raise HTTPException(status_code=500, detail="Failed to store session memory")
 
 
 @router.get("/session/{key}", summary="Get session memory")
@@ -48,7 +49,7 @@ async def get_session_memory(key: str, session_id: Optional[str] = None):
     """Get a session-level memory value."""
     service = get_memory_service()
 
-    memory = await service.get_session_memory(key, session_id)
+    memory = await service.get_session_memory(key, session_id or "default")
     if not memory:
         raise HTTPException(status_code=404, detail=f"Memory '{key}' not found")
 
@@ -64,7 +65,7 @@ async def list_session_memories(session_id: Optional[str] = None):
     """List all session memories."""
     service = get_memory_service()
 
-    memories = await service.list_session_memories(session_id)
+    memories = await service.list_session_memories(session_id or "default")
     return {
         "memories": [
             {
@@ -83,7 +84,7 @@ async def delete_session_memory(key: str, session_id: Optional[str] = None):
     """Delete a session-level memory."""
     service = get_memory_service()
 
-    success = await service.delete_session_memory(key, session_id)
+    success = await service.delete_session_memory(key, session_id or "default")
     if not success:
         raise HTTPException(status_code=404, detail=f"Memory '{key}' not found")
 
@@ -97,10 +98,10 @@ async def delete_session_memory(key: str, session_id: Optional[str] = None):
 @router.post("/project/{project_id}", summary="Set project memory")
 async def set_project_memory(
     project_id: int,
-    key: str = Body(..., description="Memory key"),
-    value: Optional[str] = Body(None, description="Memory value"),
+    key: str = Body(..., min_length=1, max_length=256, description="Memory key"),
+    value: Optional[str] = Body(None, max_length=200_000, description="Memory value"),
     data: Optional[dict] = Body(None, description="Memory data (JSON)"),
-    importance: int = Body(0, description="Importance level (0-100)")
+    importance: int = Body(0, ge=0, le=100, description="Importance level (0-100)")
 ):
     """Set a project-level memory value."""
     service = get_memory_service()
@@ -121,9 +122,9 @@ async def set_project_memory(
             "data": memory.data,
             "importance": memory.importance
         }
-    except Exception as e:
-        logger.error(f"Failed to set project memory: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Failed to set project memory")
+        raise HTTPException(status_code=500, detail="Failed to store project memory")
 
 
 @router.get("/project/{project_id}/{key}", summary="Get project memory")
@@ -146,8 +147,8 @@ async def get_project_memory(project_id: int, key: str):
 @router.post("/project/{project_id}/recall", summary="Recall project context")
 async def recall_project_context(
     project_id: int,
-    query: str = Body(..., description="Query string"),
-    max_items: int = Body(10, description="Maximum items to return")
+    query: str = Body(..., min_length=1, max_length=2000, description="Query string"),
+    max_items: int = Body(10, ge=1, le=100, description="Maximum items to return")
 ):
     """AI-powered context recall for a project."""
     service = get_memory_service()
@@ -195,12 +196,12 @@ async def delete_project_memory(project_id: int, key: str):
 
 @router.post("/preference", summary="Set a long-term preference")
 async def set_preference(
-    user_id: str = Body("default", description="User ID"),
-    category: str = Body(..., description="Preference category"),
-    key: str = Body(..., description="Preference key"),
-    value: Optional[str] = Body(None, description="Preference value"),
+    user_id: str = Body("default", min_length=1, max_length=256, description="User ID"),
+    category: str = Body(..., min_length=1, max_length=128, description="Preference category"),
+    key: str = Body(..., min_length=1, max_length=256, description="Preference key"),
+    value: Optional[str] = Body(None, max_length=200_000, description="Preference value"),
     data: Optional[dict] = Body(None, description="Preference data (JSON)"),
-    scope: str = Body("global", description="Scope: global, project, or workflow")
+    scope: Literal["global", "project", "workflow"] = Body("global", description="Scope: global, project, or workflow")
 ):
     """Set a long-term user preference."""
     service = get_memory_service()
@@ -223,9 +224,9 @@ async def set_preference(
             "data": pref.data,
             "scope": pref.scope
         }
-    except Exception as e:
-        logger.error(f"Failed to set preference: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Failed to set preference")
+        raise HTTPException(status_code=500, detail="Failed to store preference")
 
 
 @router.get("/preference/{category}/{key}", summary="Get a long-term preference")

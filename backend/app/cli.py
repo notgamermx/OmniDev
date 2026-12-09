@@ -302,12 +302,20 @@ def cmd_memory_session(cli: OmniDevCLI, args) -> int:
 
 def _desktop_connection():
     import os
-    if os.name == "nt":
-        try:
-            return json.loads((Path(os.environ.get("OMNIDEV_HOME", Path.home() / ".omnidev")) / "desktop-connection.json").read_text())
-        except (OSError, ValueError):
-            pass
+    try:
+        path = Path(os.environ.get("OMNIDEV_HOME", Path.home() / ".omnidev")) / "desktop-connection.json"
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
     return {}
+
+
+def _command_exit_code(result: dict) -> int:
+    if result.get("timed_out"):
+        return 124
+    code = result.get("exit_code")
+    return int(code) if code is not None else 1
 
 
 def main():
@@ -390,28 +398,32 @@ def main():
         from app.core.config import settings
         import uvicorn
 
-        config = Config()
-        config.set_main_option(
-            "script_location", str(Path(__file__).parent / "migrations")
-        )
-        command.upgrade(config, "head")
         host = args.host or settings.API_HOST
+        port = args.port if args.port is not None else settings.API_PORT
+        if not (1 <= port <= 65535):
+            parser.error("--port must be between 1 and 65535")
         if host not in {"127.0.0.1", "localhost", "::1"} and not (
             settings.API_TOKEN and len(settings.API_TOKEN.get_secret_value()) >= 32
         ):
             parser.error(
                 "Remote binding requires API_TOKEN with at least 32 characters"
             )
+        config = Config()
+        config.set_main_option(
+            "script_location", str(Path(__file__).parent / "migrations")
+        )
+        command.upgrade(config, "head")
         from app.main import app
-        uvicorn.run(app, host=host, port=args.port or settings.API_PORT)
+        uvicorn.run(app, host=host, port=port)
         return 0
     headers = {"Authorization": "Bearer " + args.token} if args.token else {}
+    client_timeout = None if (args.command == "tasks" and args.action == "run") else 180
     try:
         with httpx.Client(
             base_url=args.url.rstrip("/") + "/api/v1/",
             headers=headers,
-            timeout=180,
-            follow_redirects=True,
+            timeout=client_timeout,
+            follow_redirects=False,
         ) as client:
 
             def req(path, method="GET", body=None):
@@ -489,7 +501,7 @@ def main():
                             parser.error("Harness installation requires --approve-host-execution (full OS account access)")
                         result = req(path + "/install", "POST", {"approve_host_execution": True})
                         show(result)
-                        return result["exit_code"] or 0
+                        return _command_exit_code(result)
                     else:
                         if not args.prompt:
                             parser.error("--prompt is required")
@@ -497,7 +509,7 @@ def main():
                             parser.error("Harness execution requires --approve-host-execution (full OS account access)")
                         result = req(path + "/run", "POST", {"prompt": args.prompt, "path": args.path, "approve_host_execution": True})
                         print(result["output"], end="")
-                        return result["exit_code"] or 0
+                        return _command_exit_code(result)
             elif cmd == "files":
                 show(req("files?path=" + quote(args.path)))
             elif cmd == "read":
@@ -520,7 +532,7 @@ def main():
                     {"command": args.shell_command, "path": args.path},
                 )
                 print(result["output"], end="")
-                return result["exit_code"] or 0
+                return _command_exit_code(result)
             elif cmd == "memory":
                 path = (
                     f"memory/project/{args.project}"
@@ -552,7 +564,7 @@ def main():
                 if not args.message and not args.interactive:
                     parser.error("Provide a message or --interactive")
                 session = (
-                    req("sessions/" + args.session)
+                    req("sessions/" + quote(args.session, safe=""))
                     if args.session
                     else req(
                         "sessions",
@@ -560,12 +572,13 @@ def main():
                         {"name": (args.message or "CLI conversation")[:70]},
                     )
                 )
+                session_path = "sessions/" + quote(session["id"], safe="")
                 print("Session: " + session["id"], file=sys.stderr)
                 messages = session["messages"]
 
                 def send(message):
                     messages.append({"role": "user", "content": message})
-                    req("sessions/" + session["id"], "PUT", {"messages": messages})
+                    req(session_path, "PUT", {"messages": messages})
                     text = ""
                     try:
                         with client.stream(
@@ -582,6 +595,8 @@ def main():
                                 if not line.startswith("data:"):
                                     continue
                                 data = line[5:].strip()
+                                if not data:
+                                    continue
                                 if data == "[DONE]":
                                     break
                                 chunk = json.loads(data)
@@ -596,8 +611,16 @@ def main():
                                 print(content, end="", flush=True)
                         print()
                     finally:
-                        messages.append({"role": "assistant", "content": text})
-                        req("sessions/" + session["id"], "PUT", {"messages": messages})
+                        if text:
+                            messages.append({"role": "assistant", "content": text})
+                        else:
+                            # Roll back unanswered user message so failed turns don't corrupt history.
+                            if messages and messages[-1].get("role") == "user":
+                                messages.pop()
+                        try:
+                            req(session_path, "PUT", {"messages": messages})
+                        except httpx.HTTPError:
+                            pass
 
                 if args.message:
                     send(args.message)

@@ -18,6 +18,11 @@ export async function initializeDesktop() {
     } catch {
       /* Wait for migrations and the local server. */
     }
+    try {
+      await invoke("desktop_engine_status");
+    } catch (statusError) {
+      throw new Error(String(statusError));
+    }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error(

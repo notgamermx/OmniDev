@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -101,13 +102,27 @@ class Settings(BaseSettings):
             raise ValueError("API_HOST must be a non-empty hostname or IP address")
         return normalized
 
+    @field_validator("CLOUDFLARE_ACCOUNT_ID")
+    @classmethod
+    def validate_cloudflare_account_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cleaned):
+            raise ValueError("CLOUDFLARE_ACCOUNT_ID must contain only letters, digits, underscores, or hyphens")
+        return cleaned
+
     @field_validator("DATABASE_URL")
     @classmethod
     def resolve_sqlite_path(cls, value: str) -> str:
         prefix = "sqlite:///"
-        if not value.startswith(prefix) or value == "sqlite:///:memory:":
+        if not value.startswith(prefix):
             return value
         raw_path, separator, query = value[len(prefix) :].partition("?")
+        if raw_path == ":memory:" or raw_path.startswith("file:"):
+            return value
         database_path = Path(raw_path)
         if not database_path.is_absolute():
             database_path = ROOT_DIR / database_path

@@ -1,11 +1,12 @@
 """Shared session service for collaborative work."""
 
+import asyncio
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
 import uuid
 
-from sqlalchemy import select, and_, or_
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.database.session import SessionLocal
@@ -13,6 +14,10 @@ from app.models.shared_session import SharedSession, SharedSessionMembership, We
 from app.services.memory_service import MemoryService
 
 logger = logging.getLogger(__name__)
+
+
+def _is_not_expired(session: SharedSession, now_iso: str) -> bool:
+    return session.expires_at is None or session.expires_at > now_iso
 
 
 class SharedSessionService:
@@ -28,6 +33,9 @@ class SharedSessionService:
             return operation(db)
         finally:
             db.close()
+
+    async def _run_db(self, operation):
+        return await asyncio.to_thread(self._with_db, operation)
 
     # ==========================================
     # Session Management
@@ -47,7 +55,7 @@ class SharedSessionService:
         now = datetime.now(timezone.utc).isoformat()
 
         expires_at = None
-        if expires_hours:
+        if expires_hours is not None:
             expires_at = (datetime.now(timezone.utc) + timedelta(hours=expires_hours)).isoformat()
 
         def op(db: Session):
@@ -71,31 +79,40 @@ class SharedSessionService:
             logger.info(f"Created shared session: {session_id}")
             return session
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def get_shared_session(self, session_id: str) -> Optional[SharedSession]:
-        """Get a shared session by ID."""
+        """Get an active, non-expired shared session by ID."""
+        now = datetime.now(timezone.utc).isoformat()
+
         def op(db: Session):
             return db.execute(
                 select(SharedSession).where(
                     SharedSession.session_id == session_id,
-                    SharedSession.is_active == True
+                    SharedSession.is_active == True,
+                    or_(SharedSession.expires_at.is_(None), SharedSession.expires_at > now),
                 )
             ).scalar_one_or_none()
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def list_user_sessions(self, user_id: str) -> List[SharedSession]:
-        """List sessions for a user (owned or shared with)."""
+        """List active, non-expired sessions owned by or shared with a user."""
+        now = datetime.now(timezone.utc).isoformat()
+
         def op(db: Session):
-            return db.execute(
-                select(SharedSession).where(
-                    or_(
-                        SharedSession.owner_user_id == user_id,
-                        SharedSession.shared_with.contains([user_id])
-                    )
-                ).order_by(SharedSession.updated_at.desc())
+            rows = db.execute(
+                select(SharedSession)
+                .where(
+                    SharedSession.is_active == True,
+                    or_(SharedSession.expires_at.is_(None), SharedSession.expires_at > now),
+                )
+                .order_by(SharedSession.updated_at.desc())
             ).scalars().all()
-        return self._with_db(op)
+            return [
+                s for s in rows
+                if s.owner_user_id == user_id or user_id in (s.shared_with or [])
+            ]
+        return await self._run_db(op)
 
     async def share_session(
         self,
@@ -103,7 +120,7 @@ class SharedSessionService:
         shared_with: List[str],
         permission: str = "read"
     ) -> SharedSession:
-        """Share a session with other users."""
+        """Share a session with other users and update its permission."""
         def op(db: Session):
             session = db.execute(
                 select(SharedSession).where(SharedSession.session_id == session_id)
@@ -112,17 +129,17 @@ class SharedSessionService:
             if not session:
                 raise ValueError(f"Session {session_id} not found")
 
-            # Add new users to shared_with
-            existing = set(session.shared_with or [])
-            new_users = [u for u in shared_with if u not in existing]
-            session.shared_with = list(existing | set(shared_with))
+            existing = list(session.shared_with or [])
+            merged = list(dict.fromkeys([*existing, *shared_with]))
+            session.shared_with = merged
+            session.permission = permission
             session.updated_at = datetime.now(timezone.utc).isoformat()
 
             db.commit()
             db.refresh(session)
             return session
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def unshare_session(self, session_id: str, user_id: str) -> bool:
         """Remove a user from a shared session."""
@@ -134,16 +151,15 @@ class SharedSessionService:
             if not session:
                 return False
 
-            existing = set(session.shared_with or [])
+            existing = list(session.shared_with or [])
             if user_id in existing:
-                existing.remove(user_id)
-                session.shared_with = list(existing)
+                session.shared_with = [u for u in existing if u != user_id]
                 session.updated_at = datetime.now(timezone.utc).isoformat()
                 db.commit()
 
             return True
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def end_shared_session(self, session_id: str) -> bool:
         """End a shared session."""
@@ -160,7 +176,7 @@ class SharedSessionService:
             db.commit()
             return True
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     # ==========================================
     # Session Membership
@@ -172,23 +188,20 @@ class SharedSessionService:
         user_id: str,
         role: str = "viewer"
     ) -> SharedSessionMembership:
-        """Join a shared session."""
+        """Join an active, non-expired shared session."""
         now = datetime.now(timezone.utc).isoformat()
 
         def op(db: Session):
-            # Check if session exists
             session = db.execute(
                 select(SharedSession).where(SharedSession.session_id == session_id)
             ).scalar_one_or_none()
 
-            if not session or not session.is_active:
+            if not session or not session.is_active or not _is_not_expired(session, now):
                 raise ValueError(f"Session {session_id} not available")
 
-            # Check if user has access
             if session.owner_user_id != user_id and user_id not in (session.shared_with or []):
                 raise ValueError("Access denied")
 
-            # Check if already a member
             existing = db.execute(
                 select(SharedSessionMembership).where(
                     SharedSessionMembership.session_id == session_id,
@@ -199,7 +212,6 @@ class SharedSessionService:
             if existing:
                 return existing
 
-            # Create membership
             membership = SharedSessionMembership(
                 session_id=session_id,
                 user_id=user_id,
@@ -211,7 +223,7 @@ class SharedSessionService:
             db.refresh(membership)
             return membership
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def get_session_members(self, session_id: str) -> List[Dict[str, Any]]:
         """Get all members of a session."""
@@ -232,7 +244,7 @@ class SharedSessionService:
                 }
                 for m in memberships
             ]
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def leave_session(self, session_id: str, user_id: str) -> bool:
         """Leave a session."""
@@ -251,7 +263,7 @@ class SharedSessionService:
             db.commit()
             return True
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     # ==========================================
     # WebSocket Session Tracking
@@ -275,14 +287,14 @@ class SharedSessionService:
                 connected_at=now,
                 last_ping=now,
                 is_active=True,
-                channels=channels or []
+                channels=list(channels or [])
             )
             db.add(record)
             db.commit()
             db.refresh(record)
             return record
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def update_websocket_session(self, connection_id: str, **updates) -> Optional[WebSocketSession]:
         """Update a WebSocket session."""
@@ -301,7 +313,7 @@ class SharedSessionService:
             db.refresh(record)
             return record
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def get_active_websocket_sessions(self, session_id: str) -> List[WebSocketSession]:
         """Get all active WebSocket sessions for a session."""
@@ -312,7 +324,7 @@ class SharedSessionService:
                     WebSocketSession.is_active == True
                 )
             ).scalars().all()
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def end_websocket_session(self, connection_id: str) -> bool:
         """End a WebSocket session."""
@@ -328,23 +340,26 @@ class SharedSessionService:
             db.commit()
             return True
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     # ==========================================
     # Access Tracking
     # ==========================================
 
     def record_session_access(self, session_id: str, user_id: str) -> None:
-        """Record a session access."""
-        def op(db: Session):
-            session = db.execute(
-                select(SharedSession).where(SharedSession.session_id == session_id)
-            ).scalar_one_or_none()
+        """Atomically record a session access."""
+        now = datetime.now(timezone.utc).isoformat()
 
-            if session:
-                session.access_count += 1
-                session.last_accessed = datetime.now(timezone.utc).isoformat()
-                db.commit()
+        def op(db: Session):
+            db.execute(
+                update(SharedSession)
+                .where(SharedSession.session_id == session_id)
+                .values(
+                    access_count=SharedSession.access_count + 1,
+                    last_accessed=now,
+                )
+            )
+            db.commit()
 
         self._with_db(op)
 

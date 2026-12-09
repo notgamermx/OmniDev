@@ -1,39 +1,24 @@
-<!-- coderabbit-ai-generated:v1 --> 
-
-<!-- coderabbit-ai-generated-section:v1:0b4b622c185880f3bb7059bb7fe2f15834fb389b7e26ddb8e11af5f34d5544a2 -->
-
 # OmniDev
 
 A local workspace for AI-assisted software development. Chat with your chosen model, run agents with scoped tools, edit project files, and inspect execution history from a desktop app, browser, or the `omnidev` CLI.
 
 [![CI](https://github.com/notgamermx/OmniDev/actions/workflows/ci.yml/badge.svg)](https://github.com/notgamermx/OmniDev/actions/workflows/ci.yml)
 
-[Download OmniDev 1.0.4 for Windows](https://github.com/notgamermx/OmniDev/releases/download/v1.0.4/OmniDev_1.0.4_x64_en-US.msi) ·[Download OmniDev v1.0.5 for Windows](https://github.com/notgamermx/OmniDev/releases/tag/v1.0.5) [All official releases](https://github.com/notgamermx/OmniDev/releases) · [Windows installation guide](docs/WINDOWS.md)
+[Download OmniDev 1.0.4 for Windows](https://github.com/notgamermx/OmniDev/releases/download/v1.0.4/OmniDev-Windows-x64.msi) · [All official releases](https://github.com/notgamermx/OmniDev/releases) · [Windows installation guide](docs/WINDOWS.md)
 
 Tagged releases publish the MSI, portable CLI ZIP, Python wheel, Linux desktop package and checksums after required CI jobs pass. A download is available only once that release is published. GitHub Releases is the official distribution source.
 
 ## The workspace
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:06011db929d2238c8c5d3887a7e2f0487196830b05e09bb84ec539e5d7b84f03 -->
-
 ![OmniDev workspace](docs/images/workbench.png)
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:ecd4c579d4ae4912e2341a6cbec617d3c744e451ba9e9df9bb8f62e4ad54cea6 -->
-
 Conversation history and model controls share one workspace.
-
-<!-- /coderabbit-ai-generated:v1 -->
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Core features
 
 - **Your models:** configured providers appear in Chat; manage encrypted keys and optional fallback routing in Models & keys.
 - **OmniMode:** send one task to up to five saved specialist agents concurrently, then send their independent outputs to a separately configured reviewer for cross-checking and synthesis. The reviewer reports model-level review only; it does not claim to run tests or inspect external sources.
+- **Teach Mode:** generate structured, step-by-step visual board lessons with optional browser speech narration and a Microsoft Paint companion launch on Windows desktop.
 - **Project workspaces:** opening a project initializes a dedicated folder under the configured workspace root. Files supports nested folders, text editing, binary imports up to 10 MB, image previews and downloads.
 - **Development tools:** project files, editor, bounded Docker terminal, and agent tools controlled by the engine.
 - **Activity:** persisted state changes, tool calls, results, verification progress, conservative token-budget reservations, cancellation, and pause after the current operation.
@@ -54,22 +39,16 @@ flowchart LR
 
 ## Installation
 
-On Windows, install the MSI from GitHub Releases, then search **OmniDev** in Start. <!-- coderabbit-ai-generated:v1 -->
+On Windows, install the MSI from GitHub Releases, then search **OmniDev** in Start. No separate Python, Node or Rust installation is required for normal app use. WebView2 may require an internet download during installation. Shell execution additionally requires Docker Desktop running Linux containers. Packages are currently unsigned; code signing remains a release requirement.
 
-<!-- coderabbit-ai-generated-section:v1:3064195923422cda6ddfd15e1da4fcfb76b3ffe607aaa1a0722c77db2f359673 -->
-
-No separate Python, Node or Rust installation is required for normal app use.
-
-<!-- /coderabbit-ai-generated:v1 --> WebView2 may require an internet download during installation. Shell execution additionally requires Docker Desktop running Linux containers. Packages are currently unsigned; code signing remains a release requirement.
-
-For a Python installation, download the wheel from Releases:
+For a Python installation (Python 3.12+), download the wheel from Releases:
 
 ```powershell
 py -3.12 -m pip install .\omnidev-1.0.4-py3-none-any.whl
 omnidev serve
 ```
 
-Open `http://127.0.0.1:8000/app/`. Install the wheel with Python 3.12. Back up your engine home and project root before upgrades. Older `personal-ai-dev` installations should be uninstalled before installing `omnidev` because they use the same CLI command.
+Open `http://127.0.0.1:8000/app/`. On Linux, the `.deb` desktop package provides the Tauri UI without a bundled Python runtime—install the wheel and run `omnidev serve` alongside it (or connect to a remote engine in **Connection**). Back up your engine home and project root before upgrades. Older `personal-ai-dev` installations should be uninstalled before installing `omnidev` because they use the same CLI command.
 
 ## Quick start
 
@@ -164,7 +143,3 @@ The next work focuses on dependable execution and developer review. Isolated wor
 ## License
 
 [MIT](LICENSE).
-
-
-
-<!-- /coderabbit-ai-generated:v1 -->

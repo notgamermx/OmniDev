@@ -110,17 +110,22 @@ async def chat_completion(request: ChatCompletionRequest) -> dict[str, Any]:
 async def chat_completion_stream(request: ChatCompletionRequest) -> StreamingResponse:
     if not has_provider(request.provider):
         raise HTTPException(status_code=404, detail="Unknown provider")
-    try:
-        provider = make_provider(request.provider)
-    except MissingProviderCredential as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="Unknown provider") from exc
+    if not _configured(request.provider):
+        # Validate credential eagerly so unconfigured providers still return HTTP 400.
+        try:
+            probe = make_provider(request.provider)
+            await probe.close()
+        except MissingProviderCredential as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Unknown provider") from exc
 
     messages = [message.model_dump(mode="json", exclude_none=True) for message in request.messages]
 
     async def events():
+        provider = None
         try:
+            provider = make_provider(request.provider)
             async for chunk in provider.chat_completion_stream(
                 model=request.model,
                 messages=messages,
@@ -135,7 +140,8 @@ async def chat_completion_stream(request: ChatCompletionRequest) -> StreamingRes
             logger.exception("Unexpected streaming failure for provider %s", request.provider)
             yield 'data: {"error":{"detail":"Provider stream failed"}}\n\n'
         finally:
-            await provider.close()
+            if provider is not None:
+                await provider.close()
 
     return StreamingResponse(
         events(),

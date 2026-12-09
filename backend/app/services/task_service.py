@@ -1,5 +1,6 @@
 """Task service for managing task lifecycle."""
 
+import asyncio
 import logging
 import json
 from datetime import datetime, timezone
@@ -7,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select, delete, update
 
+from app.core.config import settings
 from app.database.session import SessionLocal
 from app.models.agent import Agent, Task, TaskStep
 from app.services.agent_engine import AgentEngine, TaskStatus
@@ -27,6 +29,9 @@ class TaskService:
             return operation(db)
         finally:
             db.close()
+
+    async def _run_db(self, operation):
+        return await asyncio.to_thread(self._with_db, operation)
 
     async def create_task(
         self,
@@ -68,7 +73,7 @@ class TaskService:
                 status=TaskStatus.PENDING.value,
                 priority="normal",
                 plan=goals or [],
-                max_steps=max_steps,
+                max_steps=max(1, min(200, max_steps)),
                 created_at=datetime.now(timezone.utc).isoformat(),
                 updated_at=datetime.now(timezone.utc).isoformat(),
                 task_config={
@@ -82,12 +87,13 @@ class TaskService:
             logger.info(f"Created task {task.id} for agent {agent_id}")
             return task
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def start_task(
-        self, task_id: int, project_root: str = ".", stream: bool = False
+        self, task_id: int, project_root: Optional[str] = None, stream: bool = False
     ) -> Any:
         """Start executing a task."""
+        resolved_root = str(settings.PROJECT_ROOT) if project_root is None else project_root
 
         def check_task(db):
             task = db.execute(
@@ -101,9 +107,9 @@ class TaskService:
                 )
             return task
 
-        self._with_db(check_task)
+        await self._run_db(check_task)
         try:
-            return await self.agent_engine.execute_task(task_id, project_root, stream)
+            return await self.agent_engine.execute_task(task_id, resolved_root, stream)
         except Exception:
 
             def fail_pending(db):
@@ -119,7 +125,7 @@ class TaskService:
                     db.add(TaskStep(task_id=task_id, step_index=current.step_count, kind="state", content=json.dumps({"from": before, "to": "failed", "reason": "start_failed"}), created_at=datetime.now(timezone.utc).isoformat()))
                 db.commit()
 
-            self._with_db(fail_pending)
+            await self._run_db(fail_pending)
             raise
 
     async def get_task(self, task_id: int) -> Optional[Task]:
@@ -130,7 +136,7 @@ class TaskService:
                 select(Task).where(Task.id == task_id)
             ).scalar_one_or_none()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def list_tasks(
         self,
@@ -154,7 +160,7 @@ class TaskService:
             query = query.order_by(Task.created_at.desc()).limit(limit)
             return db.execute(query).scalars().all()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def cancel_task(self, task_id: int) -> bool:
         """Cancel a running task."""
@@ -171,7 +177,7 @@ class TaskService:
             )
             return result.scalars().all()
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def get_task_with_results(self, task_id: int) -> Dict[str, Any]:
         """Get a task with its steps and results."""
@@ -189,6 +195,7 @@ class TaskService:
                 .order_by(TaskStep.step_index, TaskStep.id)
             )
             steps = steps_result.scalars().all()
+            agent = db.get(Agent, task.agent_id)
 
             return {
                 "task": {
@@ -203,7 +210,7 @@ class TaskService:
                     "error": task.error,
                     "max_steps": task.max_steps,
                     "step_count": task.step_count,
-                    "model": db.get(Agent, task.agent_id).model if db.get(Agent, task.agent_id) else None,
+                    "model": agent.model if agent else None,
                     "token_spent": (task.task_config or {}).get("token_spent", 0),
                     "created_at": task.created_at,
                     "updated_at": task.updated_at,
@@ -223,7 +230,7 @@ class TaskService:
                 "step_count": len(steps),
             }
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def update_task(
         self,
@@ -249,34 +256,33 @@ class TaskService:
             if priority is not None:
                 task.priority = priority
             if max_steps is not None:
-                task.max_steps = max_steps
+                task.max_steps = max(1, min(200, max_steps))
 
             task.updated_at = datetime.now(timezone.utc).isoformat()
             db.commit()
             db.refresh(task)
             return task
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
     async def delete_task(self, task_id: int) -> bool:
-        """Delete a task and its steps."""
+        """Cancel if active, then delete a task and its steps."""
+        await self.cancel_task(task_id)
 
         def op(db):
-            # Delete steps first
-            db.execute(delete(TaskStep).where(TaskStep.task_id == task_id))
-
             task = db.execute(
                 select(Task).where(Task.id == task_id)
             ).scalar_one_or_none()
             if not task:
                 return False
 
+            db.execute(delete(TaskStep).where(TaskStep.task_id == task_id))
             db.delete(task)
             db.commit()
             logger.info(f"Deleted task {task_id}")
             return True
 
-        return self._with_db(op)
+        return await self._run_db(op)
 
 
 # Global task service instance

@@ -3,6 +3,7 @@
 The caller must serialize this job per tag with cancel-in-progress disabled.
 """
 
+import glob
 import json
 import os
 from pathlib import Path
@@ -17,12 +18,23 @@ def gh(*args):
     return subprocess.run(['gh', *args], check=True, capture_output=True, text=True).stdout
 
 
+def _extract_http_body(raw: str) -> str:
+    normalized = raw.replace("\r\n", "\n")
+    # Handle intermediate 100 Continue or redirect header blocks cleanly.
+    blocks = normalized.split("\n\n")
+    for idx in range(len(blocks) - 1, 0, -1):
+        candidate = "\n\n".join(blocks[idx:]).strip()
+        if candidate.startswith(("{", "[")):
+            return candidate
+    return normalized.split("\n\n", 1)[1]
+
+
 def lookup(endpoint, *, missing=False):
     # Only an explicit HTTP 404 permits creation; keep all other diagnostics.
     for attempt in range(3):
         result = subprocess.run(['gh', 'api', '--include', endpoint], capture_output=True, text=True)
         if result.returncode == 0:
-            return json.loads(result.stdout.split('\n\n', 1)[1])
+            return json.loads(_extract_http_body(result.stdout))
         print(result.stderr, end='', file=sys.stderr)
         status = result.stdout.splitlines()[0] if result.stdout else ''
         if missing and status.split()[1:2] == ['404']:
@@ -55,7 +67,7 @@ def managed(name):
 def publish(directory):
     repo = f'repos/{os.environ["GH_REPO"]}'
     tag = os.environ['RELEASE_TAG']
-    files = sorted(directory.iterdir())
+    files = [entry for entry in sorted(directory.iterdir()) if entry.is_file()]
     fresh(repo, tag)
     release = lookup(f'{repo}/releases/tags/{quote(tag, safe="")}', missing=True)
     if release is None:
@@ -70,7 +82,7 @@ def publish(directory):
         for asset in old:
             if Path(asset['name']).name != asset['name']:
                 raise RuntimeError('Unsafe asset filename')
-            gh('release', 'download', tag, '--pattern', asset['name'], '--dir', str(backup))
+            gh('release', 'download', tag, '--pattern', glob.escape(asset['name']), '--dir', str(backup))
         fresh(repo, tag)
         # GitHub has no atomic multi-asset swap. Hide the release during replacement.
         gh('release', 'edit', tag, '--draft=true')

@@ -1,5 +1,6 @@
 """Connect OpenAI-compatible gateways and explicitly chosen command harnesses."""
 
+import ipaddress
 import re
 from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException
@@ -12,7 +13,11 @@ from app.services.connector_service import (
     delete_connector,
     public_connector,
 )
-from app.services.llm_providers import make_provider
+from app.services.llm_providers import (
+    make_provider,
+    MissingProviderCredential,
+    ProviderError,
+)
 from app.services.process_service import run_exec
 from app.api.v1.endpoints.workbench import project_path
 
@@ -46,6 +51,15 @@ class ProviderConnection(BaseModel):
             "::1",
         }:
             raise ValueError("Remote provider connections require HTTPS")
+        try:
+            ip = ipaddress.ip_address(url.hostname)
+            if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+                raise ValueError("Link-local, multicast, and unspecified addresses are not permitted")
+        except ValueError as exc:
+            if "not permitted" in str(exc):
+                raise
+        if url.hostname.lower() in {"metadata.google.internal", "metadata"}:
+            raise ValueError("Cloud metadata endpoints are not permitted")
         return value.rstrip("/")
 
 
@@ -89,7 +103,7 @@ def validate_id(name):
 
 
 def get_connector(kind, name):
-    value = load_connectors()[kind].get(name)
+    value = load_connectors().get(kind, {}).get(name)
     if value is None:
         raise HTTPException(404, "Connector not found")
     return value
@@ -121,25 +135,30 @@ async def put_provider(name: str, value: ProviderConnection):
 @router.get("/providers/{name}/models")
 async def provider_models(name: str):
     get_connector("providers", name)
-    provider = make_provider(name)
+    provider = None
     try:
+        provider = make_provider(name)
         response = await provider._client.get("models")
         response.raise_for_status()
         data = response.json()
+        items = data if isinstance(data, list) else (data.get("data") or [])
         return {
             "models": [
                 m["id"]
-                for m in data.get("data", [])
+                for m in items
                 if isinstance(m, dict) and isinstance(m.get("id"), str)
             ]
         }
-    except (httpx.HTTPError, ValueError, KeyError):
+    except MissingProviderCredential as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (ProviderError, httpx.HTTPError, ValueError, KeyError) as exc:
         raise HTTPException(
             502,
             "Could not list models. Check the API base URL and key; you can enter a model manually.",
-        )
+        ) from exc
     finally:
-        await provider.close()
+        if provider is not None:
+            await provider.close()
 
 
 @router.put("/harnesses/{name}")
@@ -190,7 +209,7 @@ async def install_harness(name: str, value: HarnessApproval | None = None):
     require_terminal()
     require_host_approval(value)
     harness = get_connector("harnesses", name)
-    if not harness["install_command"]:
+    if not harness.get("install_command"):
         raise HTTPException(
             400,
             "No install command saved. Install the harness using its official instructions.",
